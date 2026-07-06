@@ -99,4 +99,9 @@ object PuffinPacketType {
 
     /** Puffin metadata — behaves like METADATA (type 49). */
     const val PUFFIN_METADATA: Int = 56
+
+    /** R22 deep biometric stream (WHOOP 5.0/MG, type 0x2F = 47).
+     *  Carries high-rate HR, RR, motion (accel/gyro), skin temperature, and battery.
+     *  Enabled via the 14-flag SET_CONFIG sequence in Whoop5Config.enableR22DeepStream(). */
+    const val R22_DEEP_DATA: Int = 47
 }

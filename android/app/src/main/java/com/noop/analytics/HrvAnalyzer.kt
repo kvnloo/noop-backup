@@ -301,15 +301,52 @@ object HrvAnalyzer {
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     /**
-     * Median of a non-empty array. (Caller guarantees non-empty.) Returns 0.0 for
-     * an empty input, matching the Swift `n == 0 → 0` guard.
-     *
-     * Shared with SleepStager / AnalyticsEngine ports (Swift `HRVAnalyzer.median`).
-     */
-    fun median(values: List<Double>): Double {
-        val s = values.sorted()
-        val n = s.size
-        if (n == 0) return 0.0
-        return if (n % 2 == 1) s[n / 2] else (s[n / 2 - 1] + s[n / 2]) / 2.0
-    }
-}
+     /** Median of a non-empty array. (Caller guarantees non-empty.) Returns 0.0 for
+          * an empty input, matching the Swift `n == 0 → 0` guard.
+          *
+          * Shared with SleepStager / AnalyticsEngine ports (Swift `HRVAnalyzer.median`).
+          */
+         fun median(values: List<Double>): Double {
+             val s = values.sorted()
+             val n = s.size
+             if (n == 0) return 0.0
+             return if (n % 2 == 1) s[n / 2] else (s[n / 2 - 1] + s[n / 2]) / 2.0
+         }
+
+         /**
+          * Compute HRV metrics from a simple list of RR intervals (ms).
+          * Convenience wrapper for R22AnalyticsEngine and other callers that don't have
+          * RrInterval objects with timestamps.
+          *
+          * Applies the same cleaning pipeline (range filter + Malik ectopic rejection)
+          * as the main analyzeRaw function.
+          */
+         fun computeFromRr(rrMs: List<Int>): LiveHrvMetrics {
+             val raw = rrMs.map { it.toDouble() }
+             val result = analyzeRaw(raw)
+             return LiveHrvMetrics(
+                 rmssd = result.rmssd ?: 0.0,
+                 sdnn = result.sdnn ?: 0.0,
+                 pnn50 = result.pnn50 ?: 0.0,
+                 meanRr = result.meanNN ?: 0.0,
+                 meanHr = if (result.meanNN != null && result.meanNN!! > 0) 60000.0 / result.meanNN!! else 0.0,
+                 sampleCount = result.nClean,
+                 timestamp = System.currentTimeMillis()
+             )
+         }
+     }
+
+     /** Live HRV metrics computed from sliding window. */
+     data class LiveHrvMetrics(
+         val rmssd: Double = 0.0,      // Root mean square of successive differences (ms)
+         val sdnn: Double = 0.0,       // Standard deviation of NN intervals (ms)
+         val pnn50: Double = 0.0,      // % of successive RR diffs > 50ms
+         val meanRr: Double = 0.0,     // Mean RR interval (ms)
+         val meanHr: Double = 0.0,     // Mean heart rate (bpm)
+         val sampleCount: Int = 0,     // Number of RR intervals used
+         val timestamp: Long = System.currentTimeMillis()
+     ) {
+         companion object {
+             fun empty() = LiveHrvMetrics()
+         }
+     }

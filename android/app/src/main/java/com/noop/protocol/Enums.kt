@@ -23,7 +23,12 @@ enum class PacketType(val rawValue: Int) {
     METADATA(49),
     CONSOLE_LOGS(50),
     REALTIME_IMU_DATA_STREAM(51),
-    HISTORICAL_IMU_DATA_STREAM(52);
+    HISTORICAL_IMU_DATA_STREAM(52),
+    /** R22 deep biometric stream (WHOOP 5.0/MG, type 0x2F = 47 decimal).
+     *  Carries high-rate HR, RR, motion (accel/gyro), skin temperature, and battery.
+     *  Enabled via the 14-flag SET_CONFIG sequence in Whoop5Config.enableR22DeepStream().
+     *  Decoded in Framing.decodeR22DeepDataWhoop5. */
+    R22_DEEP_DATA(47);
 
     companion object {
         private val byRaw = entries.associateBy { it.rawValue }

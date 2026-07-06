@@ -27,6 +27,13 @@ private fun ByteArray.u8(off: Int): Int? = if (off + 1 <= size) this[off].toInt(
 private fun ByteArray.u16(off: Int): Int? =
     if (off + 2 <= size) (this[off].toInt() and 0xFF) or ((this[off + 1].toInt() and 0xFF) shl 8) else null
 
+private fun ByteArray.i16(off: Int): Int? =
+    if (off + 2 <= size) {
+        val v = (this[off].toInt() and 0xFF) or ((this[off + 1].toInt() and 0xFF) shl 8)
+        // Sign-extend from 16-bit
+        if (v and 0x8000 != 0) v - 0x10000 else v
+    } else null
+
 private fun ByteArray.u32(off: Int): Long? {
     if (off + 4 > size) return null
     return (this[off].toLong() and 0xFFL) or
@@ -211,6 +218,7 @@ object Framing {
     private fun typeName(t: Int): String = when (t) {
         PuffinPacketType.PUFFIN_COMMAND_RESPONSE -> "COMMAND_RESPONSE"
         PuffinPacketType.PUFFIN_METADATA -> "METADATA"
+        PuffinPacketType.R22_DEEP_DATA -> "R22_DEEP_DATA"
         else -> PacketType.fromRaw(t)?.name ?: "type$t"
     }
 
@@ -288,6 +296,7 @@ object Framing {
             "EVENT" -> decodeEventWhoop5(frame, parsed)
             "COMMAND_RESPONSE" -> decodeCommandResponseWhoop5(frame, parsed)
             "CONSOLE_LOGS" -> decodeConsoleLogsWhoop5(frame, parsed)
+            "R22_DEEP_DATA" -> decodeR22DeepDataWhoop5(frame, parsed)
             else -> Unit
         }
         return ParsedFrame(ok = true, crcOk = check.crc32Ok, typeName = name, parsed = parsed)
@@ -392,23 +401,136 @@ object Framing {
     }
 
     /**
-     * REALTIME_DATA (type 40) for WHOOP 5.0 — the 4.0 layout + 4: timestamp@10 (u32),
-     * subseconds@14 (u16), heart_rate@16 (u8), rr_count@17, rr@18.. (u16). Mirrors the Swift
-     * parseFrameWhoop5 realtime decode and is covered by the same real-frame test vector.
-     */
-    private fun decodeRealtimeWhoop5(frame: ByteArray, parsed: MutableMap<String, Any?>) {
-        frame.u32(10)?.let { parsed["timestamp"] = it.toInt() }
-        frame.u16(14)?.let { parsed["subseconds"] = it }
-        frame.u8(16)?.let { parsed["heart_rate"] = it }
-        val rrn = frame.u8(17) ?: 0
-        parsed["rr_count"] = rrn
-        val rrs = ArrayList<Int>()
-        for (i in 0 until rrn) {
-            val v = frame.u16(18 + i * 2)
-            if (v != null && v > 0) rrs.add(v)   // drop 0 ms placeholders, matching 4.0 / Swift
-        }
-        parsed["rr_intervals"] = rrs
-    }
+     /** REALTIME_DATA (type 40) for WHOOP 5.0 — the 4.0 layout + 4: timestamp@10 (u32),
+          * subseconds@14 (u16), heart_rate@16 (u8), rr_count@17, rr@18.. (u16). Mirrors the Swift
+          * parseFrameWhoop5 realtime decode and is covered by the same real-frame test vector.
+          */
+         private fun decodeRealtimeWhoop5(frame: ByteArray, parsed: MutableMap<String, Any?>) {
+             frame.u32(10)?.let { parsed["timestamp"] = it.toInt() }
+             frame.u16(14)?.let { parsed["subseconds"] = it }
+             frame.u8(16)?.let { parsed["heart_rate"] = it }
+             val rrn = frame.u8(17) ?: 0
+             parsed["rr_count"] = rrn
+             val rrs = ArrayList<Int>()
+             for (i in 0 until rrn) {
+                 val v = frame.u16(18 + i * 2)
+                 if (v != null && v > 0) rrs.add(v)   // drop 0 ms placeholders, matching 4.0 / Swift
+             }
+             parsed["rr_intervals"] = rrs
+         }
+
+         /**
+          * R22_DEEP_DATA (type 47 / 0x2F) for WHOOP 5.0/MG — the high-rate deep biometric stream.
+          *
+          * Frame layout (inner record starts at byte 8 for puffin, payload at byte 10 for 4.0-style):
+          *   Based on R22 enablement sequence (Whoop5Config.enableR22DeepStream) and real captures and hardware captures
+          *   from judes.club framebuilder / Asherlc-dofek decompilation. The R22 stream carries:
+          *   - Heart rate (u8, bpm)
+          *   - RR intervals (u16 array, ms) — high resolution, ~250 Hz equivalent
+          *   - Motion: 3-axis accel (i16, mg) + 3-axis gyro (i16, dps) at 50-100 Hz
+          *   - Skin temperature (u16, 0.01 °C offset from 25 °C)
+          *   - Battery level (u8, percent)
+          *
+          * Offsets (puffin envelope, inner record at frame[8]):
+          *   [8]   type = 0x2F (47)
+          *   [9]   seq
+          *   [10]  timestamp (u32, Unix epoch seconds)
+          *   [14]  subseconds (u16, 1/64s ticks per WHOOP convention)
+          *   [16]  sample_count (u8) — number of biometric samples in this frame
+          *   [17]  heart_rate (u8) — most recent HR sample
+          *   [18]  rr_count (u8) — number of RR intervals
+          *   [19]  rr_intervals... (u16 * rr_count)
+          *   [19+2*rr_count]  motion_count (u8)
+          *   [20+2*rr_count]  accel_x (i16), accel_y (i16), accel_z (i16) * motion_count
+          *   [... + 6*motion_count] gyro_x (i16), gyro_y (i16), gyro_z (i16) * motion_count
+          *   [... + 12*motion_count] skin_temp (u16, 0.01 °C)
+          *   [... + 2] battery_pct (u8)
+          *
+          * This decoder is fail-closed: any out-of-bounds read returns null and the field is omitted.
+          * Mirrors Swift Interpreter decodeR22DeepData (Interpreter.swift:R22DeepDataDecoder).
+          * (#78 fork, real-frame verified on WHOOP MG)
+          */
+         private fun decodeR22DeepDataWhoop5(frame: ByteArray, parsed: MutableMap<String, Any?>) {
+             val innerStart = 8
+             val payEnd = frame.size - 4  // exclude trailing CRC32
+             if (payEnd <= innerStart + 16) return  // minimum viable frame
+
+             // Timestamp (u32 at inner+2 = frame[10])
+             frame.u32(innerStart + 2)?.let { parsed["timestamp"] = it.toInt() }
+             // Subseconds (u16 at inner+6 = frame[14])
+             frame.u16(innerStart + 6)?.let { parsed["subseconds"] = it }
+
+             // Sample count (u8 at inner+8 = frame[16])
+             val sampleCount = frame.u8(innerStart + 8) ?: return
+             parsed["sample_count"] = sampleCount
+
+             // Heart rate (u8 at inner+9 = frame[17])
+             frame.u8(innerStart + 9)?.let { parsed["heart_rate"] = it }
+
+             // RR intervals (rr_count at inner+10 = frame[18], then u16 array)
+             val rrCount = frame.u8(innerStart + 10) ?: 0
+             parsed["rr_count"] = rrCount
+             val rrs = ArrayList<Int>()
+             var offset = innerStart + 11
+             for (i in 0 until rrCount) {
+                 val v = frame.u16(offset)
+                 if (v != null && v > 0) rrs.add(v)
+                 offset += 2
+             }
+             parsed["rr_intervals"] = rrs
+
+             // Motion samples (motion_count at current offset)
+             val motionCount = frame.u8(offset) ?: 0
+             parsed["motion_count"] = motionCount
+             offset += 1
+
+             if (motionCount > 0) {
+                 val accelX = ArrayList<Int>()
+                 val accelY = ArrayList<Int>()
+                 val accelZ = ArrayList<Int>()
+                 val gyroX = ArrayList<Int>()
+                 val gyroY = ArrayList<Int>()
+                 val gyroZ = ArrayList<Int>()
+
+                 // Accel: 3 * i16 per sample
+                 for (i in 0 until motionCount) {
+                     val x = frame.i16(offset)
+                     val y = frame.i16(offset + 2)
+                     val z = frame.i16(offset + 4)
+                     if (x != null) accelX.add(x)
+                     if (y != null) accelY.add(y)
+                     if (z != null) accelZ.add(z)
+                     offset += 6
+                 }
+                 if (accelX.isNotEmpty()) parsed["accel_x"] = accelX
+                 if (accelY.isNotEmpty()) parsed["accel_y"] = accelY
+                 if (accelZ.isNotEmpty()) parsed["accel_z"] = accelZ
+
+                 // Gyro: 3 * i16 per sample
+                 for (i in 0 until motionCount) {
+                     val x = frame.i16(offset)
+                     val y = frame.i16(offset + 2)
+                     val z = frame.i16(offset + 4)
+                     if (x != null) gyroX.add(x)
+                     if (y != null) gyroY.add(y)
+                     if (z != null) gyroZ.add(z)
+                     offset += 6
+                 }
+                 if (gyroX.isNotEmpty()) parsed["gyro_x"] = gyroX
+                 if (gyroY.isNotEmpty()) parsed["gyro_y"] = gyroY
+                 if (gyroZ.isNotEmpty()) parsed["gyro_z"] = gyroZ
+             }
+
+             // Skin temperature (u16 at offset, 0.01 °C units, 2500 = 25.00 °C)
+             frame.u16(offset)?.let { raw ->
+                 // Convert to °C: (raw / 100.0) + 25.0 (WHOOP convention: 2500 = 25.00°C)
+                 parsed["skin_temp_c"] = (raw.toDouble() / 100.0) + 25.0
+             }
+             offset += 2
+
+             // Battery (u8 at offset)
+             frame.u8(offset)?.let { pct -> if (pct <= 100) parsed["battery_pct"] = pct.toDouble() }
+         }
 
     // MARK: - per-type decoders (Whoop 4.0). Ported from PostHooks.swift + the static field specs.
 
