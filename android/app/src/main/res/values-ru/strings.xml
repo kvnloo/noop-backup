@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NOOP</string>
+    
+    <!-- Navigation & Screen Titles -->
+    <string name="screen_today">Сегодня</string>
+    <string name="screen_intelligence">Интеллект</string>
+    <string name="screen_live">Прямой эфир</string>
+    <string name="screen_intervals">Интервалы</string>
+    <string name="screen_sleep">Сон</string>
+    <string name="screen_breathe">Дыхание</string>
+    <string name="screen_stress">Стресс</string>
+    <string name="screen_workouts">Тренировки</string>
+    <string name="screen_trends">Тренды</string>
+    <string name="screen_coach">Тренер</string>
+    <string name="screen_insights">Данные</string>
+    <string name="screen_explore">Исследование</string>
+    <string name="screen_compare">Сравнение</string>
+    <string name="screen_health">Здоровье</string>
+    <string name="screen_apple_health">Apple Health</string>
+    <string name="screen_automations">Автоматизация</string>
+    <string name="screen_data_sources">Источники данных</string>
+    <string name="screen_notifications">Уведомления</string>
+    <string name="screen_support">Поддержка</string>
+    <string name="screen_settings">Настройки</string>
+    
+    <!-- Control Center / Today Screen -->
+    <string name="control_center_title">Центр управления</string>
+    <string name="control_center_subtitle">Ваш день во всех деталях</string>
+    <string name="at_a_glance">С первого взгляда</string>
+    <string name="todays_synthesis">Синтез дня</string>
+    <string name="key_metrics">Основные метрики</string>
+    <string name="today_label">Сегодня</string>
+    <string name="trend_14_day">Тренд за 14 дней</string>
+    
+    <!-- Status Words -->
+    <string name="status_depleted">Истощено</string>
+    <string name="status_low">Низко</string>
+    <string name="status_steady">Стабильно</string>
+    <string name="status_primed">Готово</string>
+    <string name="status_peak">Пик</string>
+    <string name="status_no_data">Нет данных</string>
+    
+    <!-- Metrics Labels -->
+    <string name="metric_recovery">Восстановление</string>
+    <string name="metric_strain">Нагрузка</string>
+    <string name="metric_day_strain">Дневная нагрузка</string>
+    <string name="metric_sleep">Сон</string>
+    <string name="metric_hrv">HRV</string>
+    <string name="metric_resting_hr">Пульс в покое</string>
+    <string name="metric_blood_oxygen">Кислород крови</string>
+    <string name="metric_respiratory">Дыхание</string>
+    <string name="metric_steps">Шаги</string>
+    <string name="metric_weight">Вес</string>
+    <string name="metric_calories">Калории</string>
+    
+    <!-- Metric Values & Units -->
+    <string name="of_21">из 21</string>
+    <string name="ms">мс</string>
+    <string name="bpm">уд/мин</string>
+    <string name="spo2">SpO₂</string>
+    <string name="rpm">об/мин</string>
+    <string name="eff_percent">%% эфф</string>
+    <string name="today_label_metric">сегодня</string>
+    <string name="latest_label">последний</string>
+    <string name="active_label">активно</string>
+    
+    <!-- Greeting Words -->
+    <string name="good_morning">Доброе утро</string>
+    <string name="good_afternoon">Добрый день</string>
+    <string name="good_evening">Добрый вечер</string>
+    
+    <!-- Data Messages -->
+    <string name="live_now_building">Прямой эфир. Ваши результаты строятся.</string>
+    <string name="live_building_detail">Ваш живой пульс работает от браслета, а восстановление, нагрузка и сон формируются из него в течение следующих нескольких ночей носки, совершенствуясь по мере обучения вашему базовому уровню. Хотите свою полную историю мгновенно? Импортируйте экспорт WHOOP в разделе "Источники данных" и он восстановится примерно за минуту.</string>
+    <string name="no_metrics_yet">Метрик еще нет. Синхронизируйте браслет для начала.</string>
+    <string name="recovery_low">Восстановление низко</string>
+    <string name="recovery_steady">Восстановление стабильно</string>
+    <string name="recovery_strong">Восстановление сильное</string>
+    <string name="sleep_short">но сон был короток</string>
+    <string name="sleep_consistent">и сон был стабилен</string>
+    
+    <!-- Navigation Drawer Sections -->
+    <string name="drawer_overview">Обзор</string>
+    <string name="drawer_live">Прямой эфир</string>
+    <string name="drawer_recovery">Восстановление</string>
+    <string name="drawer_activity">Активность</string>
+    <string name="drawer_insight">Данные</string>
+    <string name="drawer_health">Здоровье</string>
+    <string name="drawer_system">Система</string>
+    <string name="app_strand">Strand</string>
+    <string name="app_instrument">Инструмент</string>
+    <string name="demo_label">ДЕМО</string>
+    
+    <!-- Buttons & Actions -->
+    <string name="support_noop">Поддержать NOOP</string>
+    <string name="open_navigation">Открыть навигацию</string>
+    <string name="coming_soon">Скоро</string>
+    <string name="coming_soon_text">Этот раздел уже в пути.</string>
+    
+    <!-- Permissions -->
+    <string name="permission_ble">Разрешение Bluetooth</string>
+    <string name="permission_location">Разрешение на определение местоположения</string>
+    <string name="permission_health">Разрешение на доступ к данным здоровья</string>
+    
+    <!-- Connection States -->
+    <string name="connected">Подключено</string>
+    <string name="disconnected">Отключено</string>
+    <string name="connecting">Подключение...</string>
+    <string name="scanning">Сканирование...</string>
+    
+    <!-- Illness Banner -->
+    <string name="illness_alert">Предупреждение о здоровье</string>
+    
+    <!-- General UI -->
+    <string name="loading">Загрузка...</string>
+    <string name="error">Ошибка</string>
+    <string name="retry">Повторить</string>
+    <string name="cancel">Отмена</string>
+    <string name="save">Сохранить</string>
+    <string name="delete">Удалить</string>
+    <string name="close">Закрыть</string>
+    <string name="settings">Настройки</string>
+    <string name="about">О приложении</string>
+</resources>
