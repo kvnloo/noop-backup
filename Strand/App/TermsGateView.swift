@@ -4,7 +4,7 @@ import StrandDesign
 /// First-run acknowledgment gate (clickwrap). Shown over EVERYTHING — before onboarding, pairing, or
 /// any Bluetooth access — until the current `Terms.currentVersion` is accepted, and again if the
 /// terms materially change. The user must tick the (un-pre-checked) box and tap Accept; the accepted
-/// version is then stored locally, the on-device equivalent of a consent record. See `Terms` / `TERMS.md`.
+/// version is then stored locally, the on-device equivalent of a consent record. See `Terms`.
 struct TermsGateView: View {
     let onAccept: () -> Void
     /// One flag per `Terms.attestations` entry; every one must be ticked before Accept enables.
@@ -65,7 +65,7 @@ struct TermsGateView: View {
                             #endif
                         }
 
-                        Text("The full terms are in TERMS.md, shipped with NOOP. This is not legal advice.")
+                        Text("This is a summary, not legal advice.")
                             .font(StrandFont.footnote)
                             .foregroundStyle(StrandPalette.textTertiary)
                             .padding(.top, 2)

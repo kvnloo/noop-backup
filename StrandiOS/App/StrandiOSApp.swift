@@ -173,17 +173,14 @@ struct StrandiOSApp: App {
 }
 
 /// iOS root — the `RootTabView` shell with the first-run onboarding/pairing wizard overlaid until
-/// complete, the Terms acknowledgment gate over everything until the current version is accepted, and
-/// a "What's New" changelog sheet shown automatically after an update.
+/// complete, and the Terms acknowledgment gate over everything until the current version is accepted.
 ///
 /// This mirrors the macOS `ContentView` (same `@AppStorage` keys, same gate ordering) but swaps the
 /// excluded `RootView()` sidebar for `RootTabView()`. The shared `OnboardingWizard`, `TermsGateView`,
-/// `WhatsNewView`, `AppChangelog`, and `Terms` symbols all compile into the iOS target unchanged.
+/// and `Terms` symbols all compile into the iOS target unchanged.
 private struct iOSRootView: View {
     @AppStorage("noop.onboarded") private var onboarded = false
-    @AppStorage("noop.lastSeenChangelogVersion") private var lastSeenChangelog = ""
     @AppStorage("noop.acceptedTermsVersion") private var acceptedTerms = ""
-    @State private var showWhatsNew = false
 
     var body: some View {
         #if DEBUG
@@ -211,9 +208,6 @@ private struct iOSRootView: View {
             if !onboarded && !demoBypass {
                 OnboardingWizard(onFinished: {
                     onboarded = true
-                    // A brand-new user just saw the expectations in onboarding — don't also pop the
-                    // changelog at them; mark them current.
-                    lastSeenChangelog = AppChangelog.currentVersion
                 })
                 .transition(.opacity)
                 .zIndex(1)
@@ -228,25 +222,9 @@ private struct iOSRootView: View {
         }
         .animation(.easeInOut(duration: 0.35), value: onboarded)
         .animation(.easeInOut(duration: 0.35), value: acceptedTerms)
-        .sheet(isPresented: $showWhatsNew) {
-            WhatsNewView(onClose: {
-                lastSeenChangelog = AppChangelog.currentVersion
-                showWhatsNew = false
-            })
-        }
-        // The Terms gate must stay "over everything" — don't pop What's New on top of it after a
-        // combined terms+version update. Gate on terms being current, and re-check when they're
-        // accepted (onAppear already fired before acceptance), so What's New shows right after.
-        .onAppear {
-            showWhatsNewIfDue()
-            // Seed the current What's New into the Updates inbox (idempotent per version) so the bell
-            // collects it even if the user dismisses the auto sheet.
-            UpdateStore.shared.seedWhatsNewIfNeeded()
-        }
-        .onChange(of: acceptedTerms) { _, _ in showWhatsNewIfDue() }
     }
 
-    /// DEBUG: launched with --demo-seed, skip the first-run gates (onboarding / terms / What's New) so the
+    /// DEBUG: launched with --demo-seed, skip the first-run gates (onboarding / terms) so the
     /// FULL shell with the tab bar renders populated for verification + screenshots. No-op in Release.
     private var demoBypass: Bool {
         #if DEBUG
@@ -254,15 +232,6 @@ private struct iOSRootView: View {
         #else
         return false
         #endif
-    }
-
-    private func showWhatsNewIfDue() {
-        if demoBypass { return }
-        // Existing users who updated: their last-seen version is behind the current one.
-        if onboarded && acceptedTerms == Terms.currentVersion
-            && lastSeenChangelog != AppChangelog.currentVersion {
-            showWhatsNew = true
-        }
     }
 }
 
@@ -292,13 +261,6 @@ enum DemoScreens {
         case "fitnessage": return AnyView(FitnessAgeDemoScreen())
         case "vitality": return AnyView(VitalityDemoScreen())
         case "addwizard": return AnyView(AddWizardDemoHost())
-        // Oura onboarding: the Add-device wizard deep-linked straight to the Oura factory-reset-and-adopt
-        // prep step (the Beta banner + get/lose card + the red irreversible-consent gate), screenshot-able
-        // WITHOUT a ring.
-        case "ouraonboarding": return AnyView(OuraOnboardingDemoHost())
-        // Oura device card: the locally-adopted Oura ring card (Beta chip + per-gen honest capability copy
-        // + battery + local-state note), rendered with mock data, no ring required.
-        case "ouradevice": return AnyView(OuraDeviceDemoScreen())
         default:         return nil
         }
     }
@@ -313,16 +275,5 @@ enum DemoScreens {
 private struct AddWizardDemoHost: View {
     @EnvironmentObject var live: LiveState
     var body: some View { AddDeviceWizard(live: live, onClose: {}) }
-}
-
-/// DEBUG-only host so `--demo-screen ouraonboarding` renders the Add-device wizard deep-linked to the
-/// Oura factory-reset-and-adopt prep step (the Beta banner + what-you-get/what-you-lose card + the red
-/// irreversible-consent gate). A SwiftUI View body is main-actor, so it can pull the injected LiveState
-/// and seed the wizard's `startAt` into the Oura prep step without a ring present.
-private struct OuraOnboardingDemoHost: View {
-    @EnvironmentObject var live: LiveState
-    var body: some View {
-        AddDeviceWizard(live: live, onClose: {}, startAt: (.oura, .prep))
-    }
 }
 #endif

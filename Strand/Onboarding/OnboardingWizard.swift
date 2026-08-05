@@ -291,7 +291,7 @@ private struct WhatItDoesStep: View {
         .init(icon: "waveform.path.ecg",
               tint: StrandPalette.accent,
               title: String(localized: "Watch your heart, live"),
-              body: String(localized: "Connect a WHOOP, a heart-rate strap or a gym machine and watch each beat in real time: heart rate, variability and zones as they happen. Already have history elsewhere? Import it from WHOOP, Apple Health, Oura, Fitbit or Garmin.")),
+              body: String(localized: "Connect a WHOOP and watch each beat in real time: heart rate, variability and zones as they happen. Already have history elsewhere? Import it from a WHOOP or Apple Health export.")),
         .init(icon: "lock.shield",
               tint: StrandPalette.statusPositive,
               title: String(localized: "Own your data, offline"),
@@ -549,9 +549,9 @@ private struct ScanStep: View {
                     if showHelp { reassurance }
 
                     // WHOOP is NOOP's primary band, so onboarding leads with it — but it isn't required.
-                    // Make that obvious so a non-WHOOP user doesn't feel stuck here: they can continue now
-                    // and pair a heart-rate strap or import data afterwards (in Devices / Data Sources).
-                    Text("No WHOOP? You can still continue. Pair a heart-rate strap (Polar, Wahoo, Coospo, Garmin HRM…) or a gym machine under Devices, or import from WHOOP, Apple Health, Oura, Fitbit, Garmin and more under Data Sources. You can do either any time.")
+                    // Make that obvious so a user doesn't feel stuck here: they can continue now and pair
+                    // it or import data afterwards (in Devices / Data Sources).
+                    Text("No WHOOP nearby? You can still continue and pair it, or import a WHOOP or Apple Health export, under Devices / Data Sources any time.")
                         .font(StrandFont.footnote)
                         .foregroundStyle(StrandPalette.textTertiary)
                         .multilineTextAlignment(.center)

@@ -12,7 +12,6 @@ struct UpdateItem: Identifiable, Codable, Equatable {
     /// The flavour of update — drives the row's tinted SF Symbol and behaviour.
     enum Kind: String, Codable {
         case dismissedCard   // a Today info-card the user swiped into the inbox (restorable)
-        case whatsNew        // a release note (seeded from AppChangelog on first run after an update)
         case reading         // new data arrived (e.g. "N days backfilled") — links to Trends
         case strapAlert      // a strap-side heads-up (low battery, sync) — informational
     }
@@ -51,9 +50,6 @@ struct UpdateItem: Identifiable, Codable, Equatable {
 // use, just over an array instead of scalars (Codable round-trips the whole list under one key on every
 // mutation). A shared singleton like the other stores so any surface (Today cards, the import path) can
 // `UpdateStore.shared.post(...)` without threading an instance through.
-//
-// First-run seeding: posts the current What's New (AppChangelog.releases.first) once, tracking
-// `lastSeededVersion` so the same version is never double-posted across launches.
 @MainActor
 final class UpdateStore: ObservableObject {
 
@@ -76,10 +72,9 @@ final class UpdateStore: ObservableObject {
     private let d = UserDefaults.standard
     private enum K {
         static let items = "updates.items"
-        static let lastSeededVersion = "updates.lastSeededWhatsNewVersion"
     }
 
-    /// Inbox guard-rails (#521). Informational items (`.reading`/`.whatsNew`) are posted by background
+    /// Inbox guard-rails (#521). Informational items (`.reading`) are posted by background
     /// recompute ticks, so without a cap + dedup the list grows unbounded and re-posts the same row on a
     /// loop. We collapse an identical informational post (same kind + deepLink) landing within
     /// `dedupWindow` into the existing row (just refresh its date) instead of appending, and we evict the
@@ -107,7 +102,7 @@ final class UpdateStore: ObservableObject {
 
     // MARK: Mutations
 
-    /// Add a new item to the inbox (unread). Informational rows (`.reading`/`.whatsNew`) are deduped and
+    /// Add a new item to the inbox (unread). Informational rows (`.reading`) are deduped and
     /// capped (#521): an identical informational post (same kind + deepLink) within `dedupWindow` of an
     /// existing one just refreshes that row's date (and re-arms its unread badge) instead of appending a
     /// duplicate, and the informational backlog is trimmed to `maxItems` newest. Actionable rows
@@ -131,11 +126,11 @@ final class UpdateStore: ObservableObject {
     }
 
     private static func isInformational(_ kind: UpdateItem.Kind) -> Bool {
-        kind == .reading || kind == .whatsNew
+        kind == .reading
     }
 
     /// Trim the informational backlog to the newest `maxItems`. Actionable rows (`.dismissedCard`,
-    /// `.strapAlert`) are exempt — only `.reading`/`.whatsNew` are auto-evicted, oldest first.
+    /// `.strapAlert`) are exempt — only `.reading` is auto-evicted, oldest first.
     private func evictOverflow() {
         let informationalCount = items.lazy.filter { Self.isInformational($0.kind) }.count
         guard informationalCount > Self.maxItems else { return }
@@ -181,28 +176,6 @@ final class UpdateStore: ObservableObject {
             restoreRequest = payload
         }
         remove(item.id)
-    }
-
-    // MARK: Seeding
-
-    /// Post the current What's New as a `.whatsNew` item ONCE per version. Idempotent: tracks the last
-    /// version it seeded in UserDefaults, so a relaunch on the same version never double-posts. Call on
-    /// app appear (both shells), after the changelog version is known. `current` defaults to the live
-    /// `AppChangelog`, but is injectable for tests.
-    func seedWhatsNewIfNeeded(version: String = AppChangelog.currentVersion,
-                              title: String = AppChangelog.releases.first?.title ?? "",
-                              summary: String? = nil) {
-        guard !version.isEmpty else { return }
-        guard d.string(forKey: K.lastSeededVersion) != version else { return }
-        // Mark seeded first so a re-entrant call (or a crash mid-post) can't double-post this version.
-        d.set(version, forKey: K.lastSeededVersion)
-
-        let message = summary ?? String(localized: "NOOP \(version) is here. Tap to read what's new.")
-        post(UpdateItem(
-            kind: .whatsNew,
-            title: title.isEmpty ? String(localized: "What's new in NOOP \(version)") : title,
-            message: message
-        ))
     }
 
     // MARK: Persistence

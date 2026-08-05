@@ -3,12 +3,12 @@ import StrandDesign
 
 // MARK: - Updates inbox
 //
-// The sheet behind the Today header's bell. A calm, newest-first log of what's new — release notes,
-// "new data arrived" readings, strap heads-ups, and the Today info-cards the user swiped away (which
+// The sheet behind the Today header's bell. A calm, newest-first log of what's new — "new data
+// arrived" readings, strap heads-ups, and the Today info-cards the user swiped away (which
 // can be restored from here). Tapping an actionable row routes via NavRouter; a dismissed-card row
 // offers "Restore to Today". Everything is on-device and non-clinical — informational, never a verdict.
 //
-// Sheet idiom matches WhatsNewView: a FIXED macOS frame (a macOS sheet hosting a ScrollView collapses
+// Sheet idiom: a FIXED macOS frame (a macOS sheet hosting a ScrollView collapses
 // without one) and iOS presentationDetents via `noopSheetPresentation`.
 struct UpdatesInboxView: View {
     @EnvironmentObject var updateStore: UpdateStore
@@ -30,8 +30,7 @@ struct UpdatesInboxView: View {
             }
         }
         #if os(macOS)
-        // A fixed frame is mandatory — a macOS sheet hosting a ScrollView collapses to nothing without
-        // one (same reason WhatsNewView pins 560×640).
+        // A fixed frame is mandatory — a macOS sheet hosting a ScrollView collapses to nothing without one.
         .frame(width: 460, height: 640)
         #else
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -113,7 +112,7 @@ struct UpdatesInboxView: View {
             Text("You're all caught up.")
                 .font(StrandFont.headline)
                 .foregroundStyle(StrandPalette.textPrimary)
-            Text("New release notes and fresh data will land here.")
+            Text("Fresh data and strap notices will land here.")
                 .font(StrandFont.subhead)
                 .foregroundStyle(StrandPalette.textSecondary)
                 .multilineTextAlignment(.center)
@@ -242,7 +241,6 @@ private struct UpdateRow: View {
     private var symbol: String {
         switch item.kind {
         case .dismissedCard: return "rectangle.on.rectangle"
-        case .whatsNew:      return "sparkles"
         case .reading:       return "waveform.path.ecg"
         case .strapAlert:    return "exclamationmark.triangle"
         }
@@ -252,7 +250,6 @@ private struct UpdateRow: View {
     private var tint: Color {
         switch item.kind {
         case .dismissedCard: return StrandPalette.textSecondary
-        case .whatsNew:      return StrandPalette.accent
         case .reading:       return StrandPalette.restColor
         case .strapAlert:    return StrandPalette.statusWarning
         }

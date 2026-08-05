@@ -442,14 +442,6 @@ final class Repository: ObservableObject {
     /// `deviceId` (and its computed sibling `deviceId + "-noop"`); these are the FIXED ids.
     static let whoopSource = "my-whoop"
     static let appleHealthSource = "apple-health"
-    static let healthConnectSource = "health-connect"
-
-    /// Imported wearable-export sources whose DAILY aggregates (HRV / resting HR / sleep) can be scored
-    /// for a NOOP Charge/Rest on an import-only day, exactly like a live day (#823). These carry no raw HR
-    /// stream, so the source-only fold in IntelligenceEngine scores them from the daily aggregate vs the
-    /// person's own baseline. Matches `WearableBrand.sourceId` plus Health Connect (Android imports HC's
-    /// daily metrics under the strap source, but a sideloaded/standalone HC source id is covered too).
-    static let wearableImportSources = ["oura-import", "fitbit-import", "garmin-import", healthConnectSource]
 
     /// `yyyy-MM-dd` in the device's local zone, matching how `DailyMetric.day` is stored.
     private static let dayKeyFormatter: DateFormatter = {
@@ -658,8 +650,8 @@ final class Repository: ObservableObject {
 
     #if DEBUG
     /// v7.7.2 regression guard: DEBUG-only tally of how many times each cached heavy load actually ran its
-    /// store reads (keyed "appleHealth" / "xiaomi" / "todayDayScoped"). A same-state re-mount that restores
-    /// from cache must NOT increment this, so a test can assert the cold-mount short-circuit holds.
+    /// store reads (keyed by load name, e.g. "appleHealth" / "todayDayScoped"). A same-state re-mount that
+    /// restores from cache must NOT increment this, so a test can assert the cold-mount short-circuit holds.
     /// DEBUG-only, never shipped.
     var loadFireCounts: [String: Int] = [:]
     #endif
@@ -1286,7 +1278,7 @@ final class Repository: ObservableObject {
     /// Daily series for any metric key from a given source ("my-whoop" / "apple-health").
     /// When `source` is the canonical WHOOP id, UNION the active strap so a series stored under a re-added
     /// strap's id ("whoop-<uuid>") still surfaces alongside the canonical history (deduped per day, active
-    /// strap wins). Other sources (apple-health / xiaomi-band / lab-book) read that source verbatim.
+    /// strap wins). Other sources (apple-health / lab-book) read that source verbatim.
     ///
     /// #833/v7.7.2: `fullHistory` is a full-range sentinel. When true the read spans the whole recordable
     /// epoch ("0000-01-01" ... "9999-12-31", the same literals `dataVolumeSnapshot` uses) REGARDLESS of
@@ -1673,11 +1665,6 @@ final class Repository: ObservableObject {
         }
         if preferredSource == appleHealthSource {
             var candidates = [MetricSourceCandidate(source: appleHealthSource, key: key)]
-            // Health Connect is an Apple-equivalent body-metric source (Android only , harmless no-op on
-            // iOS/Mac, which never write a "health-connect" series). Kept here so the resolver is
-            // byte-identical to Android's, where it makes a Health-Connect-only weight history resolve in
-            // Compare (#443). A real Apple export still wins per day; HC fills the rest.
-            candidates.append(MetricSourceCandidate(source: healthConnectSource, key: key))
             if noopComputedCanFillAppleMetric(key) {
                 candidates.append(MetricSourceCandidate(source: computedSource, key: key))
             }
