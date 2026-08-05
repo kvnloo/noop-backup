@@ -252,6 +252,15 @@ final class SourceCoordinator: ObservableObject {
         registry.devices.first(where: { $0.id == id })?.sourceKind
     }
 
+    /// Classify a device id as WHOOP vs anything else. WHOOP if the id is the canonical
+    /// "my-whoop", or the registry row's `brand` is "WHOOP" (case-insensitive). Unknown ids default
+    /// to WHOOP so the coordinator stays dormant rather than ever stealing the WHOOP's BLE.
+    private func isWhoop(_ id: String) -> Bool {
+        if id == "my-whoop" { return true }
+        guard let device = registry.devices.first(where: { $0.id == id }) else { return true }
+        return Self.isWhoop(device)
+    }
+
     /// A device is WHOOP when its brand is "WHOOP" (the seeded `my-whoop` row's brand).
     static func isWhoop(_ device: PairedDevice) -> Bool {
         device.id == "my-whoop" || device.brand.caseInsensitiveCompare("WHOOP") == .orderedSame
