@@ -115,7 +115,7 @@ Notes on the build:
 
 - The Xcode **scheme is `Strand`** (the target is still named `Strand` internally), but the built
   product is **`NOOP.app`** — `project.yml` sets `PRODUCT_NAME: NOOP` and bundle id
-  `com.noopapp.noop`, with display name `NOOP`.
+  `com.bbdw.noop`, with display name `NOOP`.
 - `CODE_SIGNING_ALLOWED=NO` skips signing for a fast local compile-and-verify loop. To produce a
   runnable `.app` you instead want an **ad-hoc-signed** build (see below).
 - SPM resolves `GRDB.swift` and `ZIPFoundation` on first build into `build/SourcePackages/`.
@@ -152,7 +152,7 @@ The product lands at `build/Build/Products/Debug/NOOP.app`. You can confirm it i
 ```bash
 codesign -dvv build/Build/Products/Debug/NOOP.app
 # Signature=adhoc
-# Identifier=com.noopapp.noop
+# Identifier=com.bbdw.noop
 # CodeDirectory ... flags=0x2(adhoc)
 # TeamIdentifier=not set
 ```
@@ -202,7 +202,7 @@ open Strand.xcodeproj
 The on-device SQLite database lives inside the app sandbox container:
 
 ```
-~/Library/Containers/com.noopapp.noop/Data/.../whoop.sqlite
+~/Library/Containers/com.bbdw.noop/Data/.../whoop.sqlite
 ```
 
 `Tools/Backfill` is a small executable that re-runs the WHOOP CSV / Apple Health import mapping

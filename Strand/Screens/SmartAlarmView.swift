@@ -21,7 +21,7 @@ struct SmartAlarmView: View {
     /// Earliest wake time the nudge is derived from (minutes since midnight). Seeded from the store.
     @State private var wakeMinutes = WindDownNudge.wakeMinutes
 
-    // PR#554 (MumiZed) — per-day wake overrides. `perDayOn` reflects whether ANY override is set; the
+    // PR#554 — per-day wake overrides. `perDayOn` reflects whether ANY override is set; the
     // `overrides` map mirrors the store so the pickers stay in sync. Additive: with none set, the nudge
     // behaves exactly as before (one wake time for every evening).
     @State private var perDayOn = WindDownNudge.hasPerDayOverrides

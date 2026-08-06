@@ -1,65 +1,17 @@
 import SwiftUI
 import StrandDesign
 
-/// Support — contact + attribution to the reverse-engineering work NOOP builds on.
+/// Support — attribution to the reverse-engineering work NOOP builds on.
 struct SupportView: View {
     var body: some View {
         ScreenScaffold(title: "Support",
                        subtitle: "\(ProjectInfo.appName) is a personal, offline WHOOP companion.") {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
-                VStack(alignment: .leading, spacing: NoopMetrics.cardInnerSpacing) {
-                    SectionHeader("Help & Contact", overline: "Get in touch")
-                    contactCard
-                    builtOnCard
-                }
-                .staggeredAppear(index: 0)
+                builtOnCard
+                    .staggeredAppear(index: 0)
                 disclaimerCard
                     .staggeredAppear(index: 1)
             }
-        }
-    }
-
-    /// One hairline-divided row inside a grouped frosted card: a tinted leading glyph, a title +
-    /// detail stack, and a trailing accent chevron when the row taps through to an action.
-    @ViewBuilder
-    private func groupedRow(icon: String, tint: Color, title: LocalizedStringKey,
-                            detail: String, showsChevron: Bool) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(tint)
-                .frame(width: 28, height: 28)
-                .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(StrandFont.headline).foregroundStyle(StrandPalette.textPrimary)
-                Text(detail).font(StrandFont.subhead).foregroundStyle(StrandPalette.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if showsChevron {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(StrandPalette.accent)
-                    .accessibilityHidden(true)
-            }
-        }
-    }
-
-    private var contactCard: some View {
-        NoopCard {
-            Button {
-                if let url = URL(string: "mailto:\(ProjectInfo.contactEmail)") { PlatformOpen.url(url) }
-            } label: {
-                groupedRow(icon: "envelope.fill", tint: StrandPalette.accent,
-                           title: "Get in touch",
-                           detail: String(localized: "Questions, feedback, bugs: \(ProjectInfo.contactEmail)"),
-                           showsChevron: true)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Email \(ProjectInfo.contactEmail)")
-            .help("Email \(ProjectInfo.contactEmail)")
         }
     }
 
