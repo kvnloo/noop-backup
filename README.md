@@ -207,7 +207,7 @@ open Strand.xcodeproj
 
 Notes:
 
-- Bundle id `com.noopapp.noop`, product name **NOOP**, sandboxed with the Bluetooth and
+- Bundle id `com.bbdw.noop`, product name **NOOP**, sandboxed with the Bluetooth and
   user-selected-files entitlements.
 - Swift Package Manager resolves the only third-party dependencies automatically: **GRDB.swift**
   (SQLite) and **ZIPFoundation** (export unzip).
