@@ -20,7 +20,6 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     case labBook = "Lab Book"
     case rhythm = "Rhythm"
     case appleHealth = "Apple Health"
-    case xiaomi = "Mi Band"
     case dataSources = "Data Sources"
     case backupSync = "Backup & Sync"
     case fusedRecord = "Your Data, Fused"
@@ -56,7 +55,6 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .labBook: return "Lab Book"
         case .rhythm: return "Rhythm"
         case .appleHealth: return "Apple Health"
-        case .xiaomi: return "Mi Band"
         case .dataSources: return "Data Sources"
         case .backupSync: return "Backup & Sync"
         case .fusedRecord: return "Your Data, Fused"
@@ -99,7 +97,6 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .labBook: return String(localized: "Lab Book")
         case .rhythm: return String(localized: "Rhythm")
         case .appleHealth: return String(localized: "Apple Health")
-        case .xiaomi: return String(localized: "Mi Band")
         case .dataSources: return String(localized: "Data Sources")
         case .backupSync: return String(localized: "Backup & Sync")
         case .fusedRecord: return String(localized: "Your Data, Fused")
@@ -134,7 +131,6 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
         case .labBook: return "books.vertical.fill"
         case .rhythm: return "waveform.path"
         case .appleHealth: return "heart.fill"
-        case .xiaomi: return "figure.walk.motion"
         case .dataSources: return "square.and.arrow.down.fill"
         case .backupSync: return "externaldrive.fill.badge.icloud"
         case .fusedRecord: return "square.stack.3d.up.fill"
@@ -149,8 +145,8 @@ enum NavItem: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
-/// One collapsible sidebar section (S1, #805): the 28 flat `NavItem` cases are grouped into ~5
-/// labelled sections so the macOS sidebar stops being a 28-item flat wall. The enum cases are NOT
+/// One collapsible sidebar section (S1, #805): the flat `NavItem` cases are grouped into ~5
+/// labelled sections so the macOS sidebar stops being a flat wall of items. The enum cases are NOT
 /// touched (M5 gate): only the layout that consumes them changes. `NavGroup.all` is the single source
 /// of truth for what each section holds, so the M5 routability test can assert every `NavItem` case is
 /// still present across the groups (nothing vanished the way the iPhone Smart-Alarm row did).
@@ -163,7 +159,7 @@ struct NavGroup: Identifiable {
     /// The 5 sidebar sections, in order, mirroring the iOS More-tab grouping idiom (Insights / Body /
     /// Data & App) plus Today + Sleep as their own top sections. Devices/pairing sits at the TOP of the
     /// Data & App group so the first thing a new user reaches for stays near the surface. Every one of the
-    /// 28 `NavItem` cases appears exactly once across these groups (asserted by the M5 routability test).
+    /// every `NavItem` case appears exactly once across these groups (asserted by the M5 routability test).
     static let all: [NavGroup] = [
         NavGroup(title: "Today", id: "today", items: [.today]),
         NavGroup(title: "Sleep", id: "sleep", items: [.sleep]),
@@ -177,7 +173,7 @@ struct NavGroup: Identifiable {
             .labBook, .rhythm, .trends,
         ]),
         NavGroup(title: "Data & App", id: "data_app", items: [
-            .devices, .dataSources, .appleHealth, .xiaomi, .backupSync, .fusedRecord,
+            .devices, .dataSources, .appleHealth, .backupSync, .fusedRecord,
             .notifications, .automation, .smartAlarm, .settings, .support, .testCentre,
         ]),
     ]
@@ -203,7 +199,7 @@ struct RootView: View {
     /// (`.today`). The single-item Today/Sleep sections always read expanded so their one row shows; the
     /// multi-item groups (Body / Insights / Data & App) collapse to just their header until tapped.
     @State private var expandedGroups: Set<String> = Self.initialExpandedGroups(for: .today)
-    /// Sidebar filter text (#915). Since the collapsible sections landed (S1), 27 of the 28
+    /// Sidebar filter text (#915). Since the collapsible sections landed (S1), almost all
     /// destinations sit inside collapsed groups; typing here filters every group by its localized row
     /// title so any screen is reachable without knowing which section owns it.
     @State private var searchQuery = ""
@@ -228,7 +224,7 @@ struct RootView: View {
                 // `List(.sidebar)` doesn't inset its scroll content for a top safe-area inset, so the
                 // (transparent) lockup floated over the scrolling rows and overlapped "Intelligence".
                 brand
-                // S1 (#805): collapsible sections instead of 28 flat rows. Each multi-item group is a
+                // S1 (#805): collapsible sections instead of flat rows. Each multi-item group is a
                 // DisclosureGroup bound to `expandedGroups`; single-item groups (Today / Sleep) render
                 // their one row directly so there's nothing to expand into. The `NavItem` enum is
                 // unchanged (M5 gate): only this layout that consumes it changed.
@@ -431,7 +427,6 @@ struct RootView: View {
         case .labBook: LabBookView()
         case .rhythm: RhythmHost()
         case .appleHealth: AppleHealthView()
-        case .xiaomi: XiaomiBandView()
         case .dataSources: DataSourcesView()
         case .backupSync: BackupSyncView()
         case .fusedRecord: FusedRecordHost()

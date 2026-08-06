@@ -14,8 +14,7 @@ be checked.
 > are approximations and are not clinically validated. Self-tracking features such
 > as the Mind / mood check-in and nutrition import are **informational only** and are
 > **not** a diagnosis, treatment, or dietary/medical advice. Use at your own risk;
-> your data stays on your device. See `DISCLAIMER.md`, `TERMS.md`, and
-> `ATTRIBUTION.md` at the repo root.
+> your data stays on your device. See `ATTRIBUTION.md` at the repo root.
 
 ---
 
@@ -151,8 +150,7 @@ NOOP's own store — but it never leaves your **device**, and never touches the 
 - **Once it's in Apple Health, it's yours and Apple's, not NOOP's.** NOOP cannot read back, manage,
   or delete what you exported; that store, its backups (e.g. iCloud Health if *you* enabled it), and
   its sharing settings are governed by Apple and by your choices. **You are responsible for the data
-  you push into Apple Health and for anything you or your Shortcuts then do with it.** See
-  `DISCLAIMER.md` §5.3 and `TERMS.md` §5.
+  you push into Apple Health and for anything you or your Shortcuts then do with it.**
 
 ---
 
@@ -183,8 +181,7 @@ It holds exactly the kinds of data you would expect from the features:
   `appleDaily`, and the generic long-format `metricSeries`.
 - **Your own entries and imports**: daily **mood check-ins** (the Mind feature) and imported
   **nutrition** figures (from a Cronometer / MacroFactor CSV) are stored the same way — locally, in
-  this database, never transmitted. They are self-tracking notes, not clinical records (see
-  `DISCLAIMER.md` §5).
+  this database, never transmitted. They are self-tracking notes, not clinical records.
 - **A transient raw outbox** (`rawBatch`): compressed raw BLE frames, **prunable**.
 - **Device records** (`device`): strap id, MAC, name, first/last-seen timestamps.
 
@@ -472,10 +469,10 @@ dedicated source id `nutrition-csv`, alongside your other metrics and entirely o
 ## 6. Reporting a security issue
 
 NOOP is a hobbyist, non-commercial interoperability and research project provided
-**as-is, with no warranty**, for personal and educational use only (see
-`DISCLAIMER.md`). If you find a security or privacy issue, please open a GitHub issue
-describing the problem and a reproduction; sensitive reports can be coordinated
-privately via the contact on the project's GitHub profile. Issues will be reviewed in
+**as-is, with no warranty**, for personal and educational use only. If you find a
+security or privacy issue, please open a GitHub issue describing the problem and a
+reproduction; sensitive reports can be coordinated privately via the contact on the
+project's GitHub profile. Issues will be reviewed in
 good faith.
 
 ---
@@ -494,6 +491,6 @@ hardware the user owns, used for interoperability:
 - **`groue/GRDB.swift`** — the SQLite persistence layer.
 - **`weichsel/ZIPFoundation`** — the archive reader used by the importers.
 
-See `ATTRIBUTION.md` and `DISCLAIMER.md` for the full attribution and good-faith
-notice. NOOP contains no WHOOP proprietary code, firmware, binaries, logos, or
-assets, and performs no DRM circumvention.
+See `ATTRIBUTION.md` for the full attribution notice. NOOP contains no WHOOP
+proprietary code, firmware, binaries, logos, or assets, and performs no DRM
+circumvention.

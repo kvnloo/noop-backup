@@ -9,17 +9,16 @@ works only with **your own data**.
 > **Not affiliated with WHOOP, and not a medical device.** "WHOOP" is used only to identify the
 > hardware this software interoperates with. NOOP contains no WHOOP code, firmware, or assets. All
 > outputs (HR, HRV, recovery, strain, sleep, SpO₂, temperature) are approximations and are **not**
-> clinically validated. See [`DISCLAIMER.md`](../DISCLAIMER.md) and [`ATTRIBUTION.md`](../ATTRIBUTION.md).
+> clinically validated. See [`ATTRIBUTION.md`](../ATTRIBUTION.md).
 
 ---
 
 ## Repository layout
 
 The codebase is split into reusable, cross-platform Swift packages plus a thin platform-specific
-app layer. The **macOS app is the reference implementation**; **Android ships as a full app** under
-`android/`, and **iOS ships as a build-from-source target (`NOOPiOS`)** folded into main in v1.94 —
-built in Xcode, not distributed (no App Store / TestFlight, to stay anonymous). All reuse the same
-packages where they can.
+app layer. The **macOS app is the reference implementation**; **iOS ships as a build-from-source
+target (`NOOPiOS`)** folded into main in v1.94 — built in Xcode, not distributed (no App Store /
+TestFlight). Both reuse the same packages where they can.
 
 ```
 Strand/
@@ -221,9 +220,8 @@ swift run backfill
 iOS ships as a **build-from-source-only** target, folded into main in v1.94. There is **no App
 Store or TestFlight build** — both require a real Apple Developer identity, which is fundamentally
 at odds with NOOP staying anonymous, so the only way to run it is to build it yourself in Xcode.
-The iOS app is **newer and less battle-tested** than macOS and Android: live BLE on a real iPhone
-isn't yet fully validated. It shares the same analytics packages, so once data is in, results match
-macOS.
+The iOS app is **newer and less battle-tested** than macOS: live BLE on a real iPhone isn't yet
+fully validated. It shares the same analytics packages, so once data is in, results match macOS.
 
 The `NOOPiOS` app target (plus the `NOOPiOSWidgets` WidgetKit / Live Activity extension) already
 exists in `project.yml` — you don't need to add it. All five packages target `.iOS(.v16)`, so the
@@ -262,32 +260,6 @@ Notes:
   `#if canImport(AppKit) / #elseif canImport(UIKit)`, so the palette, fonts, and components carry
   over. macOS-only surfaces (the menu-bar HR extra, screen-lock / Shortcut strap actions) have no
   iOS equivalent and are `#if os(macOS)`-gated; iOS uses a widget / Live Activity instead.
-
----
-
-## Android (shipped)
-
-Android ships as a **full, native client** — a separate Kotlin/Gradle module rather than a port of
-the Swift app. It lives under **`android/`** with its own `README`, and a pre-built APK
-(`NOOP-full.apk`) is published in [Releases](https://github.com/NoopApp/noop/releases). A sample-data **demo** flavour still
-exists for exploring every screen with no strap, but it's now **build-from-source only**
-(`./gradlew assembleDemoDebug`) — it is no longer published as a release asset.
-
-Toolchain:
-
-| Tool            | Version |
-|-----------------|---------|
-| JDK             | 17      |
-| Android Studio  | current stable (with Android SDK) |
-| Build system    | Gradle (Android Gradle Plugin) |
-
-The Android app re-implements the same wire protocol against Android's BLE stack (the protocol
-facts in `WhoopProtocol/Resources/whoop_protocol.json` are language-agnostic). Build and run
-instructions live in **`android/README.md`** — open the `android/` directory in Android Studio, let
-Gradle sync, and run on a device with Bluetooth (an emulator cannot reach a physical strap).
-
-> The macOS app remains the reference implementation; the shared packages define the protocol,
-> storage, analytics, and import behavior every client matches.
 
 ---
 

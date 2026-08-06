@@ -79,11 +79,15 @@ final class DecoderOracleTests: XCTestCase {
                     case .int(let i): wantMag = Double(i)
                     default: XCTFail("gravity_mag must be a number in \(frame.name)"); continue
                     }
-                    let gx = parsed["gravity_x"]?.doubleValue
-                    let gy = parsed["gravity_y"]?.doubleValue
-                    let gz = parsed["gravity_z"]?.doubleValue
-                    XCTAssertNotNil(gx, "\(frame.name): gravity did not decode")
-                    let mag = ((gx ?? 0) * (gx ?? 0) + (gy ?? 0) * (gy ?? 0) + (gz ?? 0) * (gz ?? 0)).squareRoot()
+                    let gx: Double = parsed["gravity_x"]?.doubleValue ?? 0
+                    let gy: Double = parsed["gravity_y"]?.doubleValue ?? 0
+                    let gz: Double = parsed["gravity_z"]?.doubleValue ?? 0
+                    XCTAssertNotNil(parsed["gravity_x"]?.doubleValue, "\(frame.name): gravity did not decode")
+                    let gxSquared: Double = gx * gx
+                    let gySquared: Double = gy * gy
+                    let gzSquared: Double = gz * gz
+                    let sumOfSquares: Double = gxSquared + gySquared + gzSquared
+                    let mag: Double = sumOfSquares.squareRoot()
                     XCTAssertEqual(mag, wantMag, accuracy: 0.1, "\(frame.name): |gravity|")
                 default:
                     switch expected {

@@ -9,7 +9,7 @@ own: WHOOP CSV exports and Apple Health exports.
 > **Not affiliated with WHOOP.** NOOP is an independent, interoperability project built on
 > community reverse-engineering of the strap's Bluetooth protocol. It is **not a medical device**
 > and produces **approximate** physiological estimates that must not be used for diagnosis or
-> treatment. See [`DISCLAIMER.md`](../DISCLAIMER.md) and [`ATTRIBUTION.md`](../ATTRIBUTION.md).
+> treatment. See [`ATTRIBUTION.md`](../ATTRIBUTION.md).
 
 ---
 
@@ -395,5 +395,5 @@ NOOP's BLE protocol work builds on community reverse-engineering of the WHOOP st
 - **johnmiddleton12/my-whoop** — WHOOP 4.0 protocol.
 - **b-nnett/goose** — WHOOP 5.0 protocol.
 
-See [`ATTRIBUTION.md`](../ATTRIBUTION.md) for full credits and [`DISCLAIMER.md`](../DISCLAIMER.md) for
-the non-affiliation and not-a-medical-device notice.
+See [`ATTRIBUTION.md`](../ATTRIBUTION.md) for full credits. Not affiliated with WHOOP; not a
+medical device.

@@ -12,7 +12,6 @@ import UserNotifications
 enum DataSourceImportKind {
     case whoop
     case appleHealth
-    case xiaomi
 }
 
 /// Root app state: owns the live BLE connection state and the CoreBluetooth engine.
@@ -158,14 +157,11 @@ final class AppModel: ObservableObject {
     @Published var whoopImportSummary: String?
     /// Last Apple Health import result surfaced in the Apple Health card.
     @Published var appleHealthImportSummary: String?
-    /// Last Xiaomi / Mi Band import result surfaced in the Mi Band card.
-    @Published var xiaomiImportSummary: String?
     /// Typed failure flags per source , the summary's warning styling reads these instead of
     /// substring-matching the human-readable message (which misses errors like "Couldn't open
     /// the local store."). Surfaced on both the Data Sources cards and the onboarding import step.
     @Published var whoopImportFailed = false
     @Published var appleHealthImportFailed = false
-    @Published var xiaomiImportFailed = false
 
     /// True while any data-source import is writing to the local store.
     var hasActiveImport: Bool { activeImportSource != nil }
@@ -180,7 +176,6 @@ final class AppModel: ObservableObject {
         switch source {
         case .whoop: return whoopImportFailed
         case .appleHealth: return appleHealthImportFailed
-        case .xiaomi: return xiaomiImportFailed
         }
     }
 
@@ -848,58 +843,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    // MARK: - Oura adopt (factory-reset-and-adopt)
-
-    /// The live adopt outcome of the active Oura ring, mirrored off the coordinator's live `OuraLiveSource`
-    /// so the Add-device wizard can drive its "Taking over your ring" step to success or an honest Failed
-    /// WITHOUT reaching into the BLE layer. nil when no Oura source is live or no adopt is in flight. PARITY:
-    /// the Android wizard observes the same coarse outcome to leave its Adopting step.
-    @Published private(set) var ouraAdoptPhase: OuraLiveSource.AdoptPhase = .idle
-    /// The active Oura ring's honest needs-pairing message (mirrored off the live source), surfaced verbatim
-    /// on the wizard's Failed step. nil when the ring is fine or no Oura source is live.
-    @Published private(set) var ouraNeedsPairing: String?
-    /// Combine subscriptions mirroring the live Oura source's `adoptPhase` / `needsPairing` into the two
-    /// published properties above. Re-bound whenever the active Oura source changes.
-    private var ouraAdoptCancellables = Set<AnyCancellable>()
-
-    /// Take over a factory-reset Oura ring: grant the coordinator explicit adopt consent for THIS ring (so
-    /// its live session may run the one-time key install, s3.2), register it active (which starts that live
-    /// session), then begin mirroring its adopt outcome for the wizard. The irreversible-consent gate has
-    /// ALREADY been passed in the wizard (the consent tick + the "Take over this ring?" confirm); this is the
-    /// commit. Never prompts to make-active (the takeover IS the user's new active source).
-    func adoptOuraRing(_ device: PairedDevice) {
-        sourceCoordinator?.requestOuraAdopt(deviceId: device.id)
-        // Reset the mirror so a previous attempt's outcome never leaks into this one.
-        ouraAdoptPhase = .idle
-        ouraNeedsPairing = nil
-        registerDevice(device, makeActive: true)
-        bindOuraAdoptMirror()
-    }
-
-    /// (Re)bind the adopt-outcome mirror to whichever `OuraLiveSource` the coordinator has live now and on
-    /// every later swap. `flatMap` switches to the current source's `adoptPhase` (defaulting to `.idle` when
-    /// there is no source), so the published value always tracks the live source without leaking subscriptions.
-    private func bindOuraAdoptMirror() {
-        ouraAdoptCancellables.removeAll()
-        guard let coordinator = sourceCoordinator else { return }
-        coordinator.$ouraSource
-            .flatMap { source -> AnyPublisher<OuraLiveSource.AdoptPhase, Never> in
-                source?.$adoptPhase.eraseToAnyPublisher()
-                    ?? Just(.idle).eraseToAnyPublisher()
-            }
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.ouraAdoptPhase = $0 }
-            .store(in: &ouraAdoptCancellables)
-        coordinator.$ouraSource
-            .flatMap { source -> AnyPublisher<String?, Never> in
-                source?.$needsPairing.eraseToAnyPublisher()
-                    ?? Just(nil).eraseToAnyPublisher()
-            }
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] in self?.ouraNeedsPairing = $0 }
-            .store(in: &ouraAdoptCancellables)
-    }
-
     /// How many on-screen surfaces currently want the realtime HR stream (the Live tab and the
     /// in-exercise LiveWorkoutView, which can be open at the same time , the workout sheet sits over
     /// Live, or is reached straight from the Workouts tab without Live ever appearing). The stream
@@ -1542,7 +1485,6 @@ final class AppModel: ObservableObject {
             (.whoopImport, deviceId),
             (.noopComputed, deviceId + "-noop"),
             (.appleHealth, appleDeviceId),
-            (.xiaomiBand, FusionSource.xiaomiBand.rawValue),
         ]
 
         let now = Date()
@@ -1713,39 +1655,6 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Import an Apple Health export (export.zip) , streams + aggregates per-day into the store
-    /// under the `apple-health` source, then refreshes. Large exports take ~1–2 minutes.
-    func importXiaomi(url: URL) {
-        beginImport(.xiaomi)
-        Task {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                guard let store = await repo.storeHandle() else {
-                    finishImport(.xiaomi, summary: "Couldn't open the local store.", failed: true)
-                    return
-                }
-                let local = try await Self.materializeForImport(url)
-                defer { local.cleanup() }
-                emitImportFileMeta(kind: .xiaomiBand, url: local.url)
-                let summary = try await XiaomiImporter.importExport(url: local.url, into: store,
-                                                                    trace: importTraceSink())
-                try? await store.checkpointWAL()   // reclaim the WAL a bulk import grew (#590)
-                await repo.refresh()
-                let span: String
-                if let a = summary.earliest, let b = summary.latest {
-                    let f = DateFormatter(); f.dateFormat = "MMM yyyy"
-                    span = " · \(f.string(from: a))-\(f.string(from: b))"
-                } else { span = "" }
-                let days = summary.countsByCategory["days"] ?? 0
-                let sleeps = summary.countsByCategory["sleepSessions"] ?? 0
-                finishImport(.xiaomi, summary: "Imported \(days) days · \(sleeps) sleeps\(span)")
-            } catch {
-                finishImport(.xiaomi, summary: "Import failed: \(error)", failed: true)
-            }
-        }
-    }
-
     func importAppleHealth(url: URL) {
         beginImport(.appleHealth)
         // FIX 2(c): run the parse+writes at `.utility` so a large Apple Health import yields to UI
@@ -1820,7 +1729,7 @@ final class AppModel: ObservableObject {
     nonisolated static func isNoopTempScratch(_ name: String) -> Bool { name.hasPrefix("noop-") }
 
     /// Total bytes of NOOP's own `noop-*` temp scratch (a crash mid-import can strand a multi-GB one).
-    /// Recurses into directories (the Xiaomi importer stages a `noop-xiaomi-*` folder).
+    /// Recurses into directories (an importer can stage a `noop-*` folder, not just a loose file).
     nonisolated static func importTempSizeBytes() -> Int64 {
         let tmp = FileManager.default.temporaryDirectory
         guard let items = try? FileManager.default.contentsOfDirectory(
@@ -1916,9 +1825,6 @@ final class AppModel: ObservableObject {
         case .appleHealth:
             appleHealthImportSummary = nil
             appleHealthImportFailed = false
-        case .xiaomi:
-            xiaomiImportSummary = nil
-            xiaomiImportFailed = false
         }
     }
 
@@ -1931,9 +1837,6 @@ final class AppModel: ObservableObject {
         case .appleHealth:
             appleHealthImportSummary = summary
             appleHealthImportFailed = failed
-        case .xiaomi:
-            xiaomiImportSummary = summary
-            xiaomiImportFailed = failed
         }
         activeImportSource = nil
     }

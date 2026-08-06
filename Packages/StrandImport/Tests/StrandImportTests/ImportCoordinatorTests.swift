@@ -82,9 +82,7 @@ final class ImportCoordinatorTests: XCTestCase {
         }
     }
 
-    /// #3 (review): a genuinely missing file must surface fileNotFound, NOT get silently misrouted to the
-    /// wearable importer (which would then report a misleading "not an Oura/Fitbit/Garmin export").
-    /// detectAndImport falls through to the wearable importer ONLY for the notAZipOrFolder case.
+    /// A genuinely missing file must surface fileNotFound, not a misleading "unrecognized format" error.
     func testDetectAndImportMissingFileThrowsFileNotFound() {
         let missing = URL(fileURLWithPath: "/nonexistent/noop/import/definitely-not-here.json")
         XCTAssertThrowsError(try ImportCoordinator().detectAndImport(from: missing)) { error in

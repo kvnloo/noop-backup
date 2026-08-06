@@ -1,7 +1,6 @@
 import Foundation
 import Combine
 import WhoopStore
-import OuraProtocol
 
 /// Runs exactly ONE device's live BLE at a time, driven by `DeviceRegistry.activeDeviceId`.
 ///
@@ -17,17 +16,14 @@ import OuraProtocol
 ///
 /// It only ever *acts* beyond that when the registry has more than the seeded WHOOP:
 ///
-///   • switching TO a generic strap → `stopWhoop()` (BLEManager's existing `disconnect()`), then
-///     `start` the isolated `StandardHRSource` for that strap's deviceId.
-///   • switching BACK to WHOOP     → `stop()` the `StandardHRSource`, re-point the WHOOP connection to
-///     the now-active WHOOP, then `startWhoop()` (BLEManager's existing scan entry point).
+///   • switching TO the Apple Watch → leave the BLE world untouched (HealthKit owns that path).
 ///   • switching WHOOP → a DIFFERENT WHOOP → tear down the current WHOOP link, set its preferred
 ///     peripheral + active deviceId to the new WHOOP, and reconnect.
 ///
 /// It never imports or references `BLEManager`: the WHOOP start/stop AND the WHOOP targeting hooks
 /// (preferred peripheral, active deviceId) are injected closures from the app model, so the two BLE
-/// flows stay fully decoupled (mirrors `StandardHRSource`'s isolation). The one input it observes off
-/// the BLE engine — `connectedPeripheralUUID` — arrives as a plain publisher, not the manager itself.
+/// flows stay fully decoupled. The one input it observes off the BLE engine —
+/// `connectedPeripheralUUID` — arrives as a plain publisher, not the manager itself.
 @MainActor
 final class SourceCoordinator: ObservableObject {
 
@@ -50,42 +46,12 @@ final class SourceCoordinator: ObservableObject {
     private let setWhoopActiveDeviceId: (String) -> Void
     /// The most-recently-connected WHOOP peripheral's uuid, from `BLEManager.$connectedPeripheralUUID`.
     private let connectedPeripheralUUID: AnyPublisher<String?, Never>
-    /// Diagnostic sink for the ISOLATED generic-HR source's connect lifecycle. Wired at the composition
-    /// root (`AppModel`) to the SAME strap log `BLEManager` writes to (`live.append(log:)`), so generic-HR
-    /// lines land in the one log the user exports (issue #421 — the Polar/Wahoo/Coospo/Garmin-HRM path was
-    /// previously invisible). Passed straight into `StandardHRSource`. Defaults to a no-op so existing
-    /// call sites (and tests) compile unchanged.
+    /// Diagnostic sink wired at the composition root (`AppModel`) to the SAME strap log `BLEManager`
+    /// writes to (`live.append(log:)`).
     private let straplog: (String) -> Void
 
     // MARK: - State
 
-    /// The lazily-created generic-strap source. nil until the first switch to a strap; reused after.
-    private var standardSource: StandardHRSource?
-    /// The lazily-created FTMS gym-equipment source. nil until the first switch to a gym machine. An FTMS
-    /// device (sourceKind `.ftms`) is a non-WHOOP live source, so it runs through the SAME strap edge as
-    /// `standardSource` — only the source object differs. Exactly one of the two is ever live at a time.
-    private var ftmsSource: FTMSSource?
-    /// The lazily-created EXPERIMENTAL Huami source (Amazfit / Zepp / Mi Band). nil until the first switch
-    /// to a `.huami` device. Like the others it's a non-WHOOP live source sharing the same strap edge —
-    /// exactly one of the non-WHOOP sources is ever live at a time.
-    private var huamiSource: HuamiHRSource?
-    /// The lazily-created EXPERIMENTAL Oura source (Oura Ring gen 3/4/5). nil until the first switch to a
-    /// `.oura` device. Like the others it's a non-WHOOP live source sharing the same strap edge: exactly
-    /// one of the non-WHOOP sources is ever live at a time. It owns its OWN `CBCentralManager` and never
-    /// references `BLEManager`/`WhoopBleClient`, so the WHOOP path cannot regress.
-    @Published private(set) var ouraSource: OuraLiveSource?
-    /// The deviceId for which the user has granted explicit adopt consent (the wizard's irreversible gate +
-    /// "Take over this ring?" confirm). The NEXT `startOuraSource` for THIS id builds its live source with
-    /// `adoptIntent == true`, so the dangerous `0x24` key install can run for exactly that adopt session and
-    /// nothing else. Cleared as soon as it is consumed (or when adopt is cancelled), so a later reconnect of
-    /// the same ring is a normal read-only session that never re-installs a key.
-    private var pendingAdoptDeviceId: String?
-    /// The deviceId the active non-WHOOP source (`standardSource` / `ftmsSource` / `huamiSource` /
-    /// `ouraSource`) runs for.
-    private var activeStrapId: String?
-    /// True once we've transitioned onto a generic strap. While false (the default / WHOOP-active
-    /// state), switching to WHOOP is a pure no-op — we never issue a redundant WHOOP (re)scan.
-    private var onStrap = false
     /// The WHOOP device id we're currently pointed at, set the first time WHOOP becomes active and on
     /// every WHOOP→WHOOP re-point. nil until the first WHOOP activation is handled. Lets us tell "same
     /// WHOOP, no change" (no churn) from "a DIFFERENT WHOOP became active" (re-point + reconnect).
@@ -159,62 +125,39 @@ final class SourceCoordinator: ObservableObject {
     ///     no `stopWhoop()`: the watch must never tear down a live WHOOP link).
     ///   • A WHOOP, same one we're already on (incl. the single-WHOOP first launch) → DO NOTHING new.
     ///   • A DIFFERENT WHOOP → re-point the WHOOP connection (preferred peripheral + deviceId) + reconnect.
-    ///   • WHOOP active after a strap → stop the strap source + resume WHOOP.
-    ///   • A generic strap → pause WHOOP + (re)start `StandardHRSource` for that strap's id.
     func activeDeviceChanged(to id: String) {
         // The Apple Watch is a HealthKit source with `peripheralId: nil` (see `AppleWatchDevice`): there is
         // no BLE peripheral to connect, and the M1 live read happens entirely in `HealthKitBridge`'s
-        // observers + sync, off this BLE coordinator. Short-circuit BEFORE the WHOOP branch so we never
-        // route it through `switchToStrap` (which would `stopWhoop()` and then BLE-scan a peripheral that
-        // doesn't exist, tearing down the real WHOOP for nothing).
+        // observers + sync, off this BLE coordinator.
         if sourceKind(for: id) == .liveAppleWatch {
             switchToAppleWatch(id: id)
             return
         }
 
-        if isWhoop(id) {
-            switchToWhoop(id: id)
-        } else {
-            switchToStrap(id: id)
-        }
+        switchToWhoop(id: id)
     }
 
     /// Active device is the Apple Watch (a `.liveAppleWatch` HealthKit pseudo-device). It has no BLE
     /// peripheral, so this coordinator owns NONE of its data path: `HealthKitBridge` already streams it
-    /// via HealthKit observers + background delivery and persists under the `apple-health` source. The one
-    /// thing we MUST do here is leave the BLE world alone: do NOT `stopWhoop()` (a HealthKit device can't
-    /// be allowed to drop a live WHOOP link) and do NOT start any BLE source. If a non-WHOOP BLE source
-    /// (a strap / FTMS machine / Huami band) was the previously-active live source, tear it down so we're
-    /// not streaming a strap that's no longer the active device, then mark ourselves off-strap so the
-    /// next WHOOP activation resumes cleanly. The WHOOP, if it was active, is deliberately untouched.
-    private func switchToAppleWatch(id: String) {
-        if onStrap {
-            tearDownNonWhoopSource()
-            activeStrapId = nil
-            onStrap = false
-        }
+    /// via HealthKit observers + background delivery and persists under the `apple-health` source. The
+    /// one thing we MUST do here is leave the BLE world alone: do NOT `stopWhoop()` (a HealthKit device
+    /// can't be allowed to drop a live WHOOP link) and do NOT start any BLE source. The WHOOP, if it was
+    /// active, is deliberately untouched.
+    private func switchToAppleWatch(id _: String) {
         // No `stopWhoop()`, no BLE scan/connect: the watch lives entirely in HealthKitBridge.
     }
 
-    /// Active device is a WHOOP (`id`). Three sub-cases, all churn-guarded:
-    ///   • We were already on this exact WHOOP and not on a strap → pure no-op (the dormant default;
-    ///     the single-WHOOP launch lands here and touches nothing but the initial preferred-peripheral).
-    ///   • We were on a generic strap → stop that source and resume WHOOP, pointed at this WHOOP.
+    /// Active device is a WHOOP (`id`). Two sub-cases, both churn-guarded:
+    ///   • We were already on this exact WHOOP → pure no-op (the dormant default; the single-WHOOP
+    ///     launch lands here and touches nothing but the initial preferred-peripheral).
     ///   • We were on a DIFFERENT WHOOP → drop that WHOOP link and reconnect to this one.
     private func switchToWhoop(id: String) {
-        // Already streaming this exact WHOOP with no strap in between → nothing to do.
-        if !onStrap, activeWhoopId == id { return }
+        // Already streaming this exact WHOOP → nothing to do.
+        if activeWhoopId == id { return }
 
         let peripheralId = peripheralId(for: id)
 
-        if onStrap {
-            // Coming back from a generic strap / FTMS machine: tear that source down first.
-            tearDownNonWhoopSource()
-            activeStrapId = nil
-            onStrap = false
-            pointWhoop(at: id, peripheralId: peripheralId)
-            startWhoop()
-        } else if activeWhoopId == nil {
+        if activeWhoopId == nil {
             // First WHOOP activation of the session (the normal launch path). Set the targeting so the
             // existing WHOOP flow — already kicked off elsewhere on launch — uses it. For the single
             // seeded "my-whoop" (peripheralId nil, id "my-whoop") this is setPreferredPeripheral(nil)
@@ -245,151 +188,6 @@ final class SourceCoordinator: ObservableObject {
         activeWhoopId = id
     }
 
-    /// Active device is a generic strap. Pause WHOOP (once, on the WHOOP→strap edge) and run the
-    /// isolated `StandardHRSource` for this strap's deviceId. Re-running for the SAME id is a no-op.
-    private func switchToStrap(id: String) {
-        // Belt-and-braces: the Apple Watch is handled (and returned) in `activeDeviceChanged` before we
-        // ever get here, but guard the case explicitly so a future caller reaching `switchToStrap`
-        // directly can NEVER stop the WHOOP or BLE-scan a non-existent peripheral for a HealthKit device.
-        if sourceKind(for: id) == .liveAppleWatch {
-            switchToAppleWatch(id: id)
-            return
-        }
-
-        guard activeStrapId != id else { return }   // already streaming this strap → no churn
-
-        // Leaving WHOOP for the first non-WHOOP source: pause WHOOP's BLE via its existing teardown.
-        if !onStrap { stopWhoop() }
-
-        // Switching source→source: stop the previous non-WHOOP source before starting the new one.
-        tearDownNonWhoopSource()
-
-        // Route by sourceKind: an FTMS gym machine runs FTMSSource; an EXPERIMENTAL Huami device
-        // (Amazfit / Zepp / Mi Band) runs the HuamiHRSource; an EXPERIMENTAL Oura ring runs the
-        // OuraLiveSource; everything else is a generic HR strap on StandardHRSource. All are non-WHOOP
-        // live sources sharing this same strap edge. (`.liveAppleWatch` never reaches this switch: it's
-        // short-circuited above.)
-        switch sourceKind(for: id) {
-        case .ftms:  startFTMSSource(id: id)
-        case .huami: startHuamiSource(id: id)
-        case .oura:  startOuraSource(id: id)
-        default:     startStandardSource(id: id)
-        }
-        activeStrapId = id
-        onStrap = true
-    }
-
-    /// Start the isolated `StandardHRSource` for a generic HR strap `id`.
-    private func startStandardSource(id: String) {
-        let source = StandardHRSource(
-            live: live,
-            deviceId: id,
-            persist: { [storeHandle] streams in
-                Task { if let store = await storeHandle() { _ = try? await store.insert(streams, deviceId: id) } }
-            },
-            log: straplog,   // generic-HR lifecycle → the SAME exported strap log (issue #421)
-            // Surface the generic strap's standard Battery Service (0x180F) charge the SAME place the
-            // WHOOP strap battery shows (the Live/device status), via the shared LiveState funnel.
-            onBattery: { [live] pct in live.setBattery(Double(pct)) })
-        // CONNECT to the active strap's known peripheral, don't just scan. scan() only discovered + listed
-        // it but never connected, so a Polar etc. showed as "found" yet never streamed (#421). connect()
-        // reaches the cached peripheral by identifier (or scans-then-connects if not yet cached); a bare
-        // scan is the fallback only when the registry row has no/invalid identifier.
-        if let pid = peripheralId(for: id), let uuid = UUID(uuidString: pid) {
-            source.connect(uuid)
-        } else {
-            source.scan()
-        }
-        standardSource = source
-    }
-
-    /// Start the isolated `FTMSSource` for a gym machine `id`. HR (when the machine reports it) rides the
-    /// SAME `LiveState` channel, so the existing live-workout recorder scores it — no new scoring loop.
-    private func startFTMSSource(id: String) {
-        let source = FTMSSource(
-            live: live,
-            log: straplog,
-            onBattery: { [live] pct in live.setBattery(Double(pct)) })
-        if let pid = peripheralId(for: id), let uuid = UUID(uuidString: pid) {
-            source.connect(uuid)
-        } else {
-            source.scan()
-        }
-        ftmsSource = source
-    }
-
-    /// Start the EXPERIMENTAL Huami source (Amazfit / Zepp / Mi Band) for `id`. HR (standard 0x180D when
-    /// exposed, else the documented Huami custom characteristic) rides the SAME `LiveState` channel as the
-    /// other sources, so the existing live UI + recorder handle it — no new scoring loop, no fabricated
-    /// data (the source stays at "—" when it can't read a real HR).
-    private func startHuamiSource(id: String) {
-        let source = HuamiHRSource(
-            live: live,
-            deviceId: id,
-            persist: { [storeHandle] streams in
-                Task { if let store = await storeHandle() { _ = try? await store.insert(streams, deviceId: id) } }
-            },
-            log: straplog,
-            onBattery: { [live] pct in live.setBattery(Double(pct)) })
-        if let pid = peripheralId(for: id), let uuid = UUID(uuidString: pid) {
-            source.connect(uuid)
-        } else {
-            source.scan()
-        }
-        huamiSource = source
-    }
-
-    /// Start the EXPERIMENTAL Oura source (Oura Ring gen 3/4/5) for `id`, driven by the clean-room
-    /// `OuraProtocol.OuraDriver`. Decoded raw signals (HR / IBI / HRV / SpO2 / temp / sleep-phase / battery)
-    /// ride the SAME `LiveState` + persist channels as the other sources, so NOOP scores the Oura day with
-    /// its OWN Charge/Rest exactly like a WHOOP day, while Oura's encrypted readiness/sleep scores are never
-    /// read or surfaced. The ring generation is recovered from the registry row's `model` string via
-    /// `OuraRingGen.from(model:)`; the 16-byte install key is read from the Keychain via `OuraKeyStore`
-    /// (nil → the source drives its HONEST `needsPairing` path and streams nothing, never a fake value).
-    private func startOuraSource(id: String) {
-        let ringGen = OuraRingGen.from(model: model(for: id) ?? "")
-        // Adopt consent is consumed for exactly this start: only the session the user explicitly granted may
-        // install a key (s3.2). Clearing it here means a later reconnect of the SAME ring is a normal
-        // read-only session that re-authenticates with the now-stored key and never re-installs.
-        let adoptIntent = (pendingAdoptDeviceId == id)
-        pendingAdoptDeviceId = nil
-        let source = OuraLiveSource(
-            live: live,
-            deviceId: id,
-            ringGen: ringGen,
-            authKey: { OuraKeyStore.read(deviceId: id) },
-            persist: { [storeHandle] streams in
-                Task { if let store = await storeHandle() { _ = try? await store.insert(streams, deviceId: id) } }
-            },
-            log: straplog,
-            onBattery: { [live] pct in live.setBattery(Double(pct)) },
-            adoptIntent: adoptIntent)
-        if adoptIntent { straplog("Oura: adopt consent granted - this session may install NOOP's key") }
-        if let pid = peripheralId(for: id), let uuid = UUID(uuidString: pid) {
-            source.connect(uuid)
-        } else {
-            source.scan()
-        }
-        ouraSource = source
-    }
-
-    /// Grant explicit adopt consent for `deviceId` so the NEXT live Oura session for it (started when it
-    /// becomes the active device) may run the dangerous key install (s3.2). Called by the wizard AFTER its
-    /// irreversible-consent gate + "Take over this ring?" confirm, immediately before the ring is registered
-    /// active. Per OURA_PROTOCOL.md s3.2 the install is a one-time, consent-gated provisioning write.
-    func requestOuraAdopt(deviceId: String) {
-        pendingAdoptDeviceId = deviceId
-    }
-
-    /// Stop whichever non-WHOOP source (standard strap, FTMS machine, Huami device, or Oura ring) is live,
-    /// and drop the reference. Idempotent. Exactly one is ever live, but we stop all defensively.
-    private func tearDownNonWhoopSource() {
-        standardSource?.stop(); standardSource = nil
-        ftmsSource?.stop(); ftmsSource = nil
-        huamiSource?.stop(); huamiSource = nil
-        ouraSource?.stop(); ouraSource = nil
-    }
-
     // MARK: - Identity adoption
 
     /// The BLE engine connected to a WHOOP peripheral (`uuid`). Persist that stable identity onto the
@@ -398,7 +196,7 @@ final class SourceCoordinator: ObservableObject {
     ///
     /// Guards (so this never corrupts the registry):
     ///   • nil uuid (a disconnect/never-connected republish) → ignore.
-    ///   • the active device is NOT a WHOOP (a generic strap is active) → ignore; this connection isn't ours.
+    ///   • the active device is NOT a WHOOP (the Apple Watch is active) → ignore; this connection isn't ours.
     ///   • the active WHOOP already has a DIFFERENT non-nil peripheralId → a different strap connected:
     ///     - normally LOG it and do NOT clobber the stored identity (`didConnect` publishes pre-bond, so
     ///       `encryptedBond` is false — could be a transient/other strap; mis-mapping it would be wrong).
@@ -448,20 +246,13 @@ final class SourceCoordinator: ObservableObject {
         registry.devices.first(where: { $0.id == id })?.peripheralId
     }
 
-    /// The registered `sourceKind` for a device id, or nil if the registry doesn't know it. Routes the
-    /// non-WHOOP switch to the right isolated source (`.ftms` → FTMSSource, `.huami` → HuamiHRSource,
-    /// `.oura` → OuraLiveSource, anything else → StandardHRSource).
+    /// The registered `sourceKind` for a device id, or nil if the registry doesn't know it. Used to
+    /// tell the Apple Watch's `.liveAppleWatch` pseudo-device apart from a WHOOP.
     private func sourceKind(for id: String) -> SourceKind? {
         registry.devices.first(where: { $0.id == id })?.sourceKind
     }
 
-    /// The stored `model` string for a device id ("Oura Ring 3/4/5"), if the registry knows it. Used to
-    /// recover the Oura ring generation via `OuraRingGen.from(model:)`; nil for an unknown id.
-    private func model(for id: String) -> String? {
-        registry.devices.first(where: { $0.id == id })?.model
-    }
-
-    /// Classify a device id as WHOOP vs a generic strap. WHOOP if the id is the canonical
+    /// Classify a device id as WHOOP vs anything else. WHOOP if the id is the canonical
     /// "my-whoop", or the registry row's `brand` is "WHOOP" (case-insensitive). Unknown ids default
     /// to WHOOP so the coordinator stays dormant rather than ever stealing the WHOOP's BLE.
     private func isWhoop(_ id: String) -> Bool {

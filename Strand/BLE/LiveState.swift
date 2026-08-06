@@ -23,14 +23,6 @@ public final class LiveState: ObservableObject {
     /// connect/disconnect. Drives the Live pill's two-state distinction; the encrypted channel (buzz,
     /// alarm, double-tap, history offload) only works when this is true.
     @Published public var encryptedBond: Bool = false
-    /// True ONLY when a non-WHOOP live source (currently the Oura ring) is actively streaming live HR.
-    /// This is the green "STREAMING" signal for sources that have no WHOOP-style encrypted bond: it is
-    /// DELIBERATELY separate from `bonded`, which carries WHOOP encrypted-bond + buzz semantics (it gates
-    /// haptics in AppModel / BreathingView) and must not be set by the Oura path. The menu-bar pill reads
-    /// this to show STREAMING for a live ring while leaving the WHOOP bonded logic untouched. The owning
-    /// source sets it true in its streaming branch and false at every teardown (stop / needs-pairing /
-    /// radio-off / connect-fail / disconnect). Twin of the Android LiveState.streamingLiveHR.
-    @Published public var streamingLiveHR: Bool = false
     @Published public var heartRate: Int? = nil
     /// Whether the heavy R10/R11 realtime burst is currently armed (the "live feed"). Tracks the
     /// realtime INTENT (startRealtime/stopRealtime), NOT `heartRate` — the lightweight 0x2A37 profile
@@ -214,57 +206,6 @@ public final class LiveState: ObservableObject {
     /// experimental on 5.0" instead of a WHOOP-4-style "not recording"/sync-error. Reset on connect/disconnect.
     @Published public var historySyncExperimental: Bool = false
 
-    // MARK: - Standard fitness-sensor live metrics (RSC / CSC / CPS — additive, never HR)
-    //
-    // Live instantaneous speed / cadence / power from a connected standard fitness sensor (a footpod, a
-    // bike speed/cadence sensor, a power meter) read ALONGSIDE the HR profile by `StandardHRSource`. These
-    // are a PURE ADDITIVE surface for the in-exercise readout: they never touch `heartRate`, `rr`, or any
-    // scoring input — a workout is still recorded by the existing HR-driven live-workout flow. nil when no
-    // such sensor is connected / before its first packet; cleared on disconnect so a stale panel can't
-    // outlive the link. Honest: speed/cadence from CSC/CPS are DERIVED from successive packets, so they
-    // appear only once two have arrived.
-
-    /// Instantaneous speed in km/h from a connected RSC/CSC/CPS sensor (RSC direct; CSC/CPS derived).
-    @Published public var sensorSpeedKmh: Double? = nil
-    /// Instantaneous cadence — running steps/min (RSC) or crank rpm (CSC/CPS) — from a connected sensor.
-    @Published public var sensorCadence: Double? = nil
-    /// Instantaneous power in watts from a connected cycling-power (CPS) sensor.
-    @Published public var sensorPowerWatts: Int? = nil
-
-    /// Clear the standard fitness-sensor live metrics (called on disconnect / source teardown), the twin
-    /// of `clearBiometrics()` for the additive sensor surface. Leaves HR + R-R untouched.
-    public func clearSensorMetrics() {
-        sensorSpeedKmh = nil
-        sensorCadence = nil
-        sensorPowerWatts = nil
-    }
-
-    /// True when ANY standard fitness-sensor metric is currently present — drives whether the additive
-    /// in-workout sensor readout shows at all (it stays hidden until a real sensor feeds a value, so a
-    /// workout with only HR looks exactly as it does today).
-    public var hasSensorMetrics: Bool {
-        sensorSpeedKmh != nil || sensorCadence != nil || sensorPowerWatts != nil
-    }
-
-    /// Pure, honest display strings for the additive in-workout sensor readout. Each returns nil when the
-    /// sensor hasn't sent that field (the UI then hides the tile rather than showing a fabricated value).
-    /// Units are the sensor's native ones, no unit-conversion guessing: speed km/h (the decode/derivation
-    /// unit), cadence per-minute (steps/min for a footpod, crank rpm for a bike sensor — both "/min", and
-    /// LiveState doesn't carry the kind, so the neutral honest label is used), power watts. Mirrors the
-    /// JVM-tested Kotlin `StandardHrSource.formatSensor*` so the two platforms read identically. `static`
-    /// so they're trivially unit-testable away from the @MainActor instance.
-    static func formatSpeedKmh(_ kmh: Double?) -> String? {
-        guard let kmh, kmh.isFinite, kmh >= 0 else { return nil }
-        return String(format: "%.1f", kmh)
-    }
-    static func formatCadence(_ perMin: Double?) -> String? {
-        guard let perMin, perMin.isFinite, perMin >= 0 else { return nil }
-        return String(Int(perMin.rounded()))
-    }
-    static func formatPowerWatts(_ watts: Int?) -> String? {
-        guard let watts, watts >= 0 else { return nil }
-        return String(watts)
-    }
     /// Rolling log of human-readable lines for the on-device verification checklist.
     @Published public var log: [String] = []
 
