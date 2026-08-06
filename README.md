@@ -257,7 +257,6 @@ Built on community interoperability and protocol-documentation work. With thanks
 - **`weichsel/ZIPFoundation`** — export unzipping.
 
 Contains no WHOOP proprietary code, firmware, logos, or assets, and performs no DRM circumvention.
-Full detail in [`ATTRIBUTION.md`](ATTRIBUTION.md).
 
 ---
 
@@ -275,15 +274,6 @@ Provided as-is, with no warranty, for personal use. Use it at your own risk.
 
 ---
 
-## License
-
-Source-available under the [PolyForm Noncommercial License 1.0.0](LICENSE). The license covers
-NOOP's own original code and docs. Protocol facts (frame layouts, command numbers, byte offsets)
-are uncopyrightable; bundled dependencies keep their own licenses (GRDB.swift and ZIPFoundation
-are MIT — see [`NOTICE`](NOTICE)).
-
----
-
 ## Docs
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — module map.
@@ -291,5 +281,4 @@ are MIT — see [`NOTICE`](NOTICE)).
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) — the WHOOP BLE protocol.
 - [`docs/ANALYTICS.md`](docs/ANALYTICS.md) — the scoring math.
 - [`docs/PRIVACY_SECURITY.md`](docs/PRIVACY_SECURITY.md) — privacy & security model.
-- [`ATTRIBUTION.md`](ATTRIBUTION.md) — full credits and licensing notes.
 - [`project.yml`](project.yml) — XcodeGen project definition (source of `Strand.xcodeproj`).

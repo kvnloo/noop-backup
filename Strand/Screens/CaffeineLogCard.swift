@@ -21,7 +21,7 @@ struct CaffeineLogCard: View {
     /// "How long ago" quick options for logging — hours back from now.
     private let quickHoursAgo: [Int] = [0, 1, 2, 3]
 
-    // PR#566 (mvanhorn) — caffeine cutoff window + late-intake nudge. OPT-IN (default OFF, manual-first):
+    // PR#566 — caffeine cutoff window + late-intake nudge. OPT-IN (default OFF, manual-first):
     // when enabled, NOOP works back from the user's bedtime by the dose's decay lead and flags any logged
     // intake that lands past that cutoff, with a calm inline nudge. Keys MIRROR the Android prefs
     // (KEY_CAFFEINE_CUTOFF / KEY_CAFFEINE_BEDTIME_MIN, default 23:00) so a layout reads the same on both.

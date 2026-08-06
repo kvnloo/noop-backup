@@ -21,7 +21,7 @@ enum WindDownNudge {
         static let sleepNeed = "windDown.sleepNeedMinutes"   // default 8h
         static let lead = "windDown.leadMinutes"             // default 30m
         static let wake = "windDown.wakeMinutes"             // earliest wake, minutes since midnight
-        // PR#554 (MumiZed) — per-day wake overrides. A JSON map of {weekday(1=Sun…7=Sat): wakeMinutes}.
+        // PR#554 — per-day wake overrides. A JSON map of {weekday(1=Sun…7=Sat): wakeMinutes}.
         // Empty / no entry for a day = that day uses the default `wakeMinutes`, so the feature is purely
         // additive (no override → exactly the old single-time behaviour).
         static let perDayWake = "windDown.perDayWakeMinutes"
