@@ -120,8 +120,7 @@ struct SleepView: View {
                        // syncing note now own `live` in their own leaves), so a 1 Hz HR tick no longer
                        // re-evaluates this heavy body.
                        onRefresh: { await repo.refresh() },
-                       lazy: true,
-                       topBackground: liquidScaffoldSky()) {
+                       lazy: true) {
             Group {
                 if let resolved {
                     // Each top-level section fades + rises in sequence on first appear (Reduce-Motion safe).
@@ -339,9 +338,7 @@ struct SleepView: View {
         let score = model.performance.latest
         VStack(alignment: .leading, spacing: NoopMetrics.gap) {
             SectionHeader("Sleep performance", overline: "Last night", trailing: String(localized: "Rest"))
-            // A subtle night atmosphere sits behind the sleep hero ONLY (the Rest world's whisper:
-            // faint indigo wash + crescent moon over the near-black canvas, no glow), clipped to the
-            // card. Replaces the now-flat ScenicHeroBackground here.
+            // A faint, static Rest-tinted wash sits behind the sleep hero ONLY, clipped to the card.
             VStack(spacing: NoopMetrics.space4) {
                 if let score {
                     // The signature liquid gauge: a filling vessel tinted Rest, with the 0–100 score
@@ -394,7 +391,7 @@ struct SleepView: View {
             }
             .padding(NoopMetrics.cardInnerPadding + NoopMetrics.space1)
             .frame(maxWidth: .infinity)
-            .timeOfDayBackground(.night)
+            .background(StrandPalette.restColor.opacity(0.07))
             .clipShape(RoundedRectangle(cornerRadius: NoopMetrics.cardRadius, style: .continuous))
         }
     }

@@ -264,7 +264,7 @@ struct RootTabView: View {
         // detail screens get their own nav bar + back button.
         NavigationStack {
             view
-                .background(StrandPalette.surfaceBase.ignoresSafeArea())
+                .background { AppBackground() }
                 .toolbar(.hidden, for: .navigationBar)
         }
         .toolbar(.hidden, for: .tabBar)   // we draw our own FloatingTabBar
@@ -279,8 +279,7 @@ struct RootTabView: View {
     private var moreTab: some View {
         NavigationStack {
             ScreenScaffold(title: "More", subtitle: "Everything else, one tap away",
-                           onRefresh: { await repo.refresh() },
-                           topBackground: liquidScaffoldSky()) {
+                           onRefresh: { await repo.refresh() }) {
                 moreSection("Insights") {
                     MoreRow("What Moves You", "wand.and.sparkles") { InsightsHubView() }
                     MoreRow("Intelligence", "brain.head.profile") { IntelligenceView() }

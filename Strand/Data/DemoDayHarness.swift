@@ -5,10 +5,9 @@ import Foundation
 //
 // A promo-animation aid (NOT shipped). When the process is launched with `--demo-hour <Int>` (the two
 // args arrive separately via `simctl launch`), this pins the Today screen to a single believable
-// "moment in the day": it swaps the day-cycle SCENE to that hour's illustration and overrides a small
-// set of Today read-outs (Effort, greeting, readiness badge, Synthesis copy, and the Stress / HRV /
-// Resting-HR cards) with a hand-tuned per-hour value so a sweep of `--demo-hour 2 … 22` captures every
-// background with a plausible stat progression across the day.
+// "moment in the day": it overrides a small set of Today read-outs (Effort, greeting, readiness badge,
+// Synthesis copy, and the Stress / HRV / Resting-HR cards) with a hand-tuned per-hour value so a sweep
+// of `--demo-hour 2 … 22` captures a plausible stat progression across the day.
 //
 // Gating: the WHOLE file is `#if DEBUG`, so it is stripped from every Release build. At runtime nothing
 // changes unless `--demo-hour` is present: `applyLaunchArgsIfNeeded()` leaves `active == nil` otherwise,
@@ -35,12 +34,9 @@ enum DemoDayHarness {
     /// The pinned frame, or nil when `--demo-hour` was not passed (→ zero behaviour change).
     static private(set) var active: DemoDayFrame?
 
-    /// The override hour for the day-cycle scene, when a frame is active.
-    static var hour: Int? { active?.hour }
-
     /// The ten frames, one per captured hour, ordered through the day. Hand-tuned so the stat
     /// progression reads believably as the day advances (Effort climbs and settles, HRV/RHR ebb and
-    /// flow, stress peaks midday). The scene each hour resolves to is owned by `DayCycleScene`.
+    /// flow, stress peaks midday).
     static let frames: [DemoDayFrame] = [
         DemoDayFrame(hour: 2,  greeting: "Good night",     readiness: "Solid",    effort: 3,  hrvMs: 84, rhrBpm: 50, stress0to3: 0, synthHeadline: "Resting",      synthBody: "Deep in the night. Your body is recovering."),
         DemoDayFrame(hour: 5,  greeting: "Early start",    readiness: "Solid",    effort: 5,  hrvMs: 81, rhrBpm: 51, stress0to3: 0, synthHeadline: "Waking",       synthBody: "First light. Recovery is looking strong."),
