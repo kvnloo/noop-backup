@@ -417,6 +417,26 @@ final class IntelligenceEngine: ObservableObject {
         // only the executor the reads resume on changes. Diagnostic (#691) lines are computed inside (pure
         // inputs) and returned so they can be replayed through `diagnosticSink` here, in the SAME order.
         let computedId = deviceId + "-noop"
+
+        // Real sleep/wake regularity for the Rest composite's "consistency" term (0.10 weight). Until
+        // now `analyzeDay`'s `sleepConsistency` was NEVER threaded through from here despite its own doc
+        // comment claiming "IntelligenceEngine refines them from history" — every night silently used the
+        // neutral 0.5 placeholder, so an erratic sleep schedule never dented Rest/Charge the way the
+        // composite's design intends. `VitalityEngine.sleepConsistency` already exists and is proven (it
+        // backs the Vitality score below) — this just wires the SAME function into the score it was
+        // originally designed for. Built from BOTH the imported history (`hist`) and this app's own
+        // previously-computed nights (`computedId`) so a BLE-only, non-importing install still gets a
+        // real signal; imports win where both exist, matching every other merge in this pass.
+        let histComputedForConsistency = ((try? await store.dailyMetrics(deviceId: computedId, from: "0000-01-01", to: "9999-12-31")) ?? [])
+        // Computed rows folded first, imported rows folded second so imports WIN on a shared day key —
+        // an immutable `reduce`, not a mutated `var`, since this is captured into the `@Sendable`
+        // detached closure below.
+        let sleepHoursByDay: [String: Double] = (histComputedForConsistency + hist).reduce(into: [:]) { acc, d in
+            guard let m = d.totalSleepMin, m > 0 else { return }
+            acc[d.day] = m / 60.0
+        }
+        let sortedSleepConsistencyDays = sleepHoursByDay.keys.sorted()
+
         // Bind `deviceId` (a MainActor instance `let`) to a local Sendable `String` so the @Sendable
         // detached closure captures the VALUE, never `self` (which would be an isolation violation).
         let ownerFallbackId = deviceId
@@ -551,6 +571,11 @@ final class IntelligenceEngine: ObservableObject {
                 // built ONLY when the mode is active. nil otherwise = analyzeDay's byte-identical default path.
                 var sleepTrace: [String] = []
                 let traceSink: ((String) -> Void)? = sleepTraceActive ? { sleepTrace.append($0) } : nil
+                // Trailing 7 nights STRICTLY BEFORE `day` (never including it, so a night can't
+                // influence its own consistency score) feed the Rest composite's regularity term.
+                let priorSleepNights = sortedSleepConsistencyDays.filter { $0 < day }.suffix(7)
+                    .compactMap { sleepHoursByDay[$0] }
+                let sleepConsistencyForDay = VitalityEngine.sleepConsistency(nightlyHours: priorSleepNights)
                 let res = AnalyticsEngine.analyzeDay(day: day, hr: hr, rr: rr, resp: resp, gravity: grav,
                                                      steps: steps, dayHr: dayHr, daySteps: daySteps,
                                                      dayGravity: dayGrav,
@@ -558,6 +583,7 @@ final class IntelligenceEngine: ObservableObject {
                                                      skinTempFamily: skinFamily,   // #938
                                                      profile: up, baselines: baselines1, maxHROverride: maxHR,
                                                      tzOffsetSeconds: tzOffset, wristOff: wristOff,
+                                                     sleepConsistency: sleepConsistencyForDay,
                                                      habitualMidsleepSec: habitualMidsleepSec,
                                                      bandSleepState: bandSleepState,
                                                      // #690: thread the V2 toggle into the NORMAL staging path so
