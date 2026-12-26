@@ -1031,12 +1031,11 @@ fun TodayScreen(
                 confirmedOrSyntheticOnset = activeDayCycle?.onsetTs,
                 calendarStart = selectedDay.atStartOfDay(zone).toEpochSecond(),
             )
-            // #908: read the active strap ∪ canonical "my-whoop" union, NOT a hardcoded "my-whoop". A strap
-            // re-added through the device manager banks its live HR under its own fresh id, so a pinned
-            // "my-whoop" read returned nothing and Effort integrated to 0 off an empty series. Single-WHOOP
-            // install resolves to "my-whoop" ⇒ one id ⇒ byte-identical read.
-            val todayHr = runCatching { viewModel.repo.hrSamplesUnion(viewModel.activeStrapId, start, now) }
-                .getOrDefault(emptyList())
+            // Effort and the daily card use one scoring device, independent of Live focus.
+            val todayHr = runCatching {
+                val owner = viewModel.hrOwnerForWindow(selectedDay.toString(), selectedDay.atStartOfDay(zone).toEpochSecond(), now)
+                viewModel.repo.hrSamplesForDevice(owner, start, now, limit = 200_000)
+            }.getOrDefault(emptyList())
             // effMaxHR resolution matches AnalyticsEngine: manual HR-max override first, else Tanaka from age.
             val effMaxHR = profileStore.hrMaxOverride.takeIf { it > 0 }?.toDouble()
                 ?: if (profileStore.age > 0) StrainScorer.tanakaHRmax(profileStore.age.toDouble()) else null
@@ -4007,7 +4006,7 @@ private fun HostedCardsSection(
     // against 2pm there at twenty past four. This asks again on the producer's shared cadence; the
     // foreground lens is passed below so Today's curve also matches Stress detail when personal mode is on.
     val stressLifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(needsStressCurve, days, viewModel.activeStrapId, stressLifecycleOwner) {
+    LaunchedEffect(needsStressCurve, days, stressLifecycleOwner) {
         if (!needsStressCurve) {
             stressCurve = emptyList()
             stressActivityMaskedHours = 0
@@ -4026,10 +4025,19 @@ private fun HostedCardsSection(
                 // producer documents as keep-what-you-had rather than "today scored nothing". Holding
                 // the last curve matters more here than for a single pass: blanking the card on one bad
                 // tick would be a visible flicker on a screen that is sitting open.
+                val nowSeconds = System.currentTimeMillis() / 1000L
+                val zone = ZoneId.systemDefault()
+                val day = Instant.ofEpochSecond(nowSeconds).atZone(zone).toLocalDate()
+                val owner = StressLoadCancellation.read {
+                    viewModel.hrOwnerForWindow(day.toString(), day.atStartOfDay(zone).toEpochSecond(), nowSeconds)
+                }
                 StressWidgetProducer.todayCurve(
                     viewModel.repo,
-                    viewModel.activeStrapId,
+                    owner,
                     personalBaseline = NoopPrefs.stressPersonalBaseline(context),
+                    nowSeconds = nowSeconds,
+                    zone = zone,
+                    singleDevice = true,
                 )
                     ?.let {
                         stressCurve = it.points

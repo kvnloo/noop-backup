@@ -171,16 +171,17 @@ class StressWidgetStoredGateTest {
         val worker = source("android/app/src/main/java/com/noop/widget/StressWidgetRefresh.kt")
 
         assertTrue(
-            "the screen's periodic re-read gate must use the union witness",
-            screen.contains("vm.repo.hrUnionFingerprint(vm.activeStrapId, window.fromEpochSecond, nowSeconds)"),
+            "the screen's periodic re-read gate and score must use the same day owner",
+            screen.contains("vm.repo.hrFingerprintWindow(owner, window.fromEpochSecond, nowSeconds)") &&
+                screen.contains("loadDaytimeCore(vm, owner, nowSeconds, zone, personal)"),
         )
         assertTrue(
             "the worker's stored gate must route through storedFingerprint",
             worker.contains("StressWidgetRefresh.storedFingerprint("),
         )
         assertFalse(
-            "the legacy Stress screen guards a union read, not a single device",
-            screen.contains("hrFingerprintWindow("),
+            "the screen must not gate on the legacy union",
+            screen.contains("hrUnionFingerprint("),
         )
         assertTrue(
             "the widget worker must gate and score the same resolved device id",

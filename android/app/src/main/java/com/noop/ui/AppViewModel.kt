@@ -553,12 +553,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val nowMs = System.currentTimeMillis()
         val now = nowMs / 1000L
         val from = now - 14L * 86_400L
-        // hrBucketsUnion, not hrBuckets: the Swift twin's `repo.hrBuckets(from:to:)` UNIONs the active
-        // strap with the canonical "my-whoop" (#814 read spine). Reading one id here would give Android
-        // strictly less data than Apple after a strap re-add — enough to miss the 24-bucket floor and
-        // render no estimate where Swift renders one. Single-WHOOP install resolves to one id either way.
-        val buckets = runCatching { repository.hrBucketsUnion(deviceId, from, now, 3_600L) }
-            .getOrDefault(emptyList())
+        val buckets = runCatching {
+            scoringHrWindows(from, now).flatMap { window ->
+                repository.hrBucketsForDevice(window.owner, window.from, window.to, 3_600L)
+            }
+        }.getOrDefault(emptyList())
         val tz = TimeZone.getDefault().getOffset(nowMs) / 1000L
         return circadianBinsFrom(buckets, tz)
     }
@@ -2094,6 +2093,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     internal fun workoutRecordingDeviceId(): String = noopApp.sourceCoordinator.workoutDeviceId()
     internal suspend fun hrOwnerForWindow(day: String, from: Long, to: Long): String =
         noopApp.hrOwnerForWindow(day, from, to)
+
+    internal data class ScoringHrWindow(val owner: String, val from: Long, val to: Long)
+
+    /** Pick whole calendar days, then merge only adjacent days owned by the same device so a
+     *  single-device workout can still span midnight without splicing different HR streams. */
+    internal suspend fun scoringHrWindows(from: Long, to: Long): List<ScoringHrWindow> {
+        val zone = java.time.ZoneId.systemDefault()
+        val windows = mutableListOf<ScoringHrWindow>()
+        var cursor = from
+        while (cursor <= to) {
+            val day = java.time.Instant.ofEpochSecond(cursor).atZone(zone).toLocalDate()
+            val start = day.atStartOfDay(zone).toEpochSecond()
+            val end = minOf(to, day.plusDays(1).atStartOfDay(zone).toEpochSecond() - 1)
+            val owner = hrOwnerForWindow(day.toString(), start, end)
+            val last = windows.lastOrNull()
+            if (last != null && last.owner == owner) {
+                windows[windows.lastIndex] = last.copy(to = end)
+            } else {
+                windows.add(ScoringHrWindow(owner, cursor, end))
+            }
+            cursor = end + 1
+        }
+        return windows
+    }
 
     internal suspend fun recordedWorkouts(from: Long, to: Long): List<WorkoutRow> {
         val ids = noopApp.deviceRegistry.all().filter { SourceCoordinator.isLive(it) }.map { it.id }

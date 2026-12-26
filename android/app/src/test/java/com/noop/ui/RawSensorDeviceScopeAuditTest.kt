@@ -170,14 +170,11 @@ class RawSensorDeviceScopeAuditTest {
         assertTrue("StressScreen.kt not found", stress.isFile)
         val source = stripComments(stress.readText())
 
-        val bypasses = directRawRead.findAll(source).map { it.value }.toList()
-        assertTrue(
-            "Stress must not select a raw device id itself; use the repository unions: $bypasses",
-            bypasses.isEmpty(),
-        )
-        for (api in listOf("hrSamplesUnion(", "rrIntervalsUnion(", "gravitySamplesUnion(")) {
-            assertTrue("Stress must read through $api", source.contains(api))
+        assertTrue("Stress must resolve the scoring owner for the day", source.contains("vm.hrOwnerForWindow("))
+        for (api in listOf("hrSamplesForDevice", "rrIntervalsForDevice", "gravitySamplesForDevice")) {
+            assertTrue("Stress must use the same owner for $api", source.contains("$api(owner, "))
         }
+        assertFalse("Stress must not merge timelines from two devices", source.contains("SamplesUnion(") || source.contains("IntervalsUnion("))
     }
 
     @Test

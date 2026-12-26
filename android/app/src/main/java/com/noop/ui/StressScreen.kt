@@ -139,30 +139,25 @@ fun StressScreen(vm: AppViewModel, onBreathe: () -> Unit = {}) {
     // moved the disagreement rather than ended it, since a screen left open would then be the stale
     // one. Both surfaces now age at the same rate, which is the actual ask in the report.
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
-    androidx.compose.runtime.LaunchedEffect(vm.activeStrapId, lifecycleOwner) {
-        // Guarded on a witness as WIDE as the read it stands in front of. `loadDaytimeCore` fetches
-        // hrSamplesUnion, rrIntervalsUnion and gravitySamplesUnion, so a gate keyed on the active strap
-        // alone is narrower than what it guards: a backfill landing today's rows under an alias id
-        // (#908, a strap re-added through the device manager) moves the read's answer without moving
-        // the gate, and this screen then holds the pre-backfill curve for as long as it stays open.
-        // That is the screen half of #2710.
-        //
-        // `loadDaytimeCore` is the expensive read on this screen, three windowed row fetches plus the
-        // two HRV engines, and repeating it was free when it happened once on open. On a timer it is
-        // not: with the strap disconnected, or simply quiet, nothing about today's heart rate has moved
-        // and re-reading produces a result identical to the one already on screen. One indexed count
-        // and max per source id answers that for the price of neither.
+    androidx.compose.runtime.LaunchedEffect(vm, lifecycleOwner) {
+        // Resolve the same day owner as the widget. A focus change is not a score change.
         var lastHrFingerprint: String? = null
         lifecycleOwner.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
             while (true) {
                 val nowSeconds = System.currentTimeMillis() / 1000L
-                val window = stressLocalDayWindowContaining(nowSeconds, ZoneId.systemDefault())
-                val fingerprint = StressLoadCancellation.read {
-                    vm.repo.hrUnionFingerprint(vm.activeStrapId, window.fromEpochSecond, nowSeconds)
+                val zone = ZoneId.systemDefault()
+                val window = stressLocalDayWindowContaining(nowSeconds, zone)
+                val owner = StressLoadCancellation.read {
+                    vm.hrOwnerForWindow(window.day.toString(), window.fromEpochSecond, nowSeconds)
+                }
+                val fingerprint = owner?.let {
+                    StressLoadCancellation.read {
+                        "$owner:${window.day}:${vm.repo.hrFingerprintWindow(owner, window.fromEpochSecond, nowSeconds)}"
+                    }
                 }
                 // A failed fingerprint reads as "cannot tell", which loads rather than skips: being
                 // wrong about this costs one pass, being wrong the other way freezes the screen.
-                if (fingerprint == null || fingerprint != lastHrFingerprint) {
+                if (owner != null && (fingerprint == null || fingerprint != lastHrFingerprint)) {
                     lastHrFingerprint = fingerprint
                     // TWO phases, so the chart is not held behind work it does not use (#2181). The
                     // scoring pass publishes first and the line can draw; the two optional HRV lenses,
@@ -171,7 +166,7 @@ fun StressScreen(vm: AppViewModel, onBreathe: () -> Unit = {}) {
                     // the LaunchedEffect's main thread, which is what made this a frozen screen instead
                     // of a slow one.
                     val personal = NoopPrefs.stressPersonalBaseline(context)
-                    val core = runCatching { loadDaytimeCore(vm, personal) }.getOrNull()
+                    val core = StressLoadCancellation.read { loadDaytimeCore(vm, owner, nowSeconds, zone, personal) }
                     daytime = core?.daytime ?: DaytimeStress.Result.EMPTY
                     daytimeUsesPersonalBaseline = core?.usesPersonalBaseline == true
                     val beats = core?.rr.orEmpty()
@@ -247,29 +242,30 @@ private data class DaytimeCore(
  */
 private suspend fun loadDaytimeCore(
     vm: AppViewModel,
+    owner: String,
+    nowSeconds: Long,
+    zone: ZoneId,
     personalBaseline: Boolean,
 ): DaytimeCore = withContext(Dispatchers.Default) {
-    val nowSeconds = System.currentTimeMillis() / 1000L
-    val zone = ZoneId.systemDefault()
     val todayWindow = stressLocalDayWindowContaining(nowSeconds, zone)
     val from = todayWindow.fromEpochSecond
     val tzOffsetSeconds = zone.rules.getOffset(Instant.ofEpochSecond(nowSeconds)).totalSeconds.toLong()
-    val hr = vm.repo.hrSamplesUnion(vm.activeStrapId, from, nowSeconds, limit = 200_000)
+    val hr = vm.repo.hrSamplesForDevice(owner, from, nowSeconds, limit = 200_000)
     if (hr.size < DaytimeStress.minHourHrSamples) {
         return@withContext DaytimeCore(DaytimeStress.Result.EMPTY, emptyList(), false)
     }
-    val rr = vm.repo.rrIntervalsUnion(vm.activeStrapId, from, nowSeconds, limit = 200_000)
+    val rr = vm.repo.rrIntervalsForDevice(owner, from, nowSeconds, limit = 200_000)
     // Wrist accelerometer for the motion gate: an ambulatory hour is EXERTION, not stress, so it is
     // masked rather than scored (DaytimeStress). Same repo read as R-R; empty on hardware or imports
     // with no gravity, which is exactly the "no masking, prior behaviour" degradation.
-    val gravity = vm.repo.gravitySamplesUnion(vm.activeStrapId, from, nowSeconds, limit = 200_000)
+    val gravity = vm.repo.gravitySamplesForDevice(owner, from, nowSeconds, limit = 200_000)
     // Score against the PERSONAL cross-day baseline only when the user opted in (#463) AND enough worn
     // history exists (DaytimeBaselines.scoringMode is the degradation gate); else the day's own calm
     // hours (DayRelative, the default). The trailing-history reads happen only past the HR-count guard
     // above and only while the toggle is ON, so the default read is byte-identical to before. Twin of
     // the shared iOS DaytimeStressMode resolver.
     val mode = selectedDaytimeStressMode(
-        vm.repo, vm.activeStrapId, todayWindow.day, zone, personalBaseline,
+        vm.repo, owner, todayWindow.day, zone, personalBaseline, singleDevice = true,
     )
     // includeTimeline: the SLIDING read, so the screen's line moves in half-hours instead of stepping
     // through whole clock hours (#2144). The scored unit is still a full hour; this only decides how

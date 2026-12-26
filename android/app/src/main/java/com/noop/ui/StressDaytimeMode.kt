@@ -93,6 +93,7 @@ internal suspend fun selectedDaytimeStressMode(
     todayLocalDay: LocalDate,
     zone: ZoneId,
     personalBaseline: Boolean,
+    singleDevice: Boolean = false,
 ): DaytimeStress.ScoringMode {
     if (!personalBaseline) return DaytimeStress.ScoringMode.DayRelative
 
@@ -102,15 +103,18 @@ internal suspend fun selectedDaytimeStressMode(
     // [StressLensCache].
     val spanFrom = stressLocalDayWindow(todayLocalDay.minusDays(baselineHistoryDays.toLong()), zone).fromEpochSecond
     val spanTo = stressLocalDayWindow(todayLocalDay.minusDays(1L), zone).toEpochSecondInclusive
-    val cacheKey = "$deviceId|$todayLocalDay|$zone|" +
-        repo.hrUnionFingerprint(deviceId, spanFrom, spanTo)
+    val witness = if (singleDevice) repo.hrFingerprintWindow(deviceId, spanFrom, spanTo).toString()
+        else repo.hrUnionFingerprint(deviceId, spanFrom, spanTo)
+    val cacheKey = "$deviceId|$todayLocalDay|$zone|$singleDevice|$witness"
     return StressLensCache.resolve(cacheKey) {
         val aggregates = ArrayList<DaytimeBaselines.DayAggregate>(baselineHistoryDays)
         // Oldest -> newest so the EWMA fold replays history in order. Reduce each day immediately: the
         // fold needs two Doubles per day, not 30 days of raw HR and R-R held in memory at once (#2107).
         for (back in baselineHistoryDays downTo 1) {
             val window = stressLocalDayWindow(todayLocalDay.minusDays(back.toLong()), zone)
-            val dayHr = repo.hrSamplesUnion(
+            val dayHr = if (singleDevice) repo.hrSamplesForDevice(
+                deviceId, window.fromEpochSecond, window.toEpochSecondInclusive, limit = 200_000,
+            ) else repo.hrSamplesUnion(
                 deviceId,
                 window.fromEpochSecond,
                 window.toEpochSecondInclusive,
@@ -120,7 +124,9 @@ internal suspend fun selectedDaytimeStressMode(
             // The live baseline scores HR only while the RMSSD term is disabled. Reading up to
             // 200k R-R rows for each of 30 days cannot change its result and delays the card.
             val dayRr = if (DaytimeStress.daytimeRMSSDScoringEnabled) {
-                repo.rrIntervalsUnion(
+                if (singleDevice) repo.rrIntervalsForDevice(
+                    deviceId, window.fromEpochSecond, window.toEpochSecondInclusive, limit = 200_000,
+                ) else repo.rrIntervalsUnion(
                     deviceId,
                     window.fromEpochSecond,
                     window.toEpochSecondInclusive,

@@ -198,7 +198,7 @@ internal object StressWidgetProducer {
                 val tzOffsetSeconds =
                     zone.rules.getOffset(Instant.ofEpochSecond(nowSeconds)).totalSeconds.toLong()
                 val mode = selectedDaytimeStressMode(
-                    repo, deviceId, window.day, zone, personalBaseline,
+                    repo, deviceId, window.day, zone, personalBaseline, singleDevice = singleDevice,
                 )
                 DaytimeStress.analyze(
                     hr, rr, gravity, tzOffsetSeconds, mode,

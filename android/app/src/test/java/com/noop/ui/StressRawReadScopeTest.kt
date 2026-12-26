@@ -20,9 +20,9 @@ class StressRawReadScopeTest {
     @Test
     fun intradayAndBaselineUseDeviceAwareRawReads() {
         val text = source().replace(Regex("\\s+"), " ")
-        assertTrue(text.contains("hrSamplesUnion(vm.activeStrapId"))
-        assertTrue(text.contains("rrIntervalsUnion(vm.activeStrapId"))
-        assertTrue(text.contains("gravitySamplesUnion(vm.activeStrapId"))
+        assertTrue(text.contains("hrSamplesForDevice(owner"))
+        assertTrue(text.contains("rrIntervalsForDevice(owner"))
+        assertTrue(text.contains("gravitySamplesForDevice(owner"))
         assertFalse(Regex("(hrSamples|rrIntervals|gravitySamples)\\(\\s*\"my-whoop\"").containsMatchIn(text))
     }
 

@@ -264,13 +264,6 @@ private suspend fun autoDetectCandidate(
     val fromSec = nowSec - AUTO_DETECT_DAYS_BACK * 86_400L
     val repo = viewModel.repo
 
-    // #767/#717: read HR over the ACTIVE-strap UNION, not the hardcoded "my-whoop" id. A live-BLE strap
-    // banks its raw under its OWN fresh id ("whoop-<uuid>", #908), so a read pinned to "my-whoop" finds
-    // NOTHING and auto-detect goes silent — even though sleep/charge (which read the union) keep working.
-    // Mirrors iOS Repository.autoDetectCandidate(), which reads the hrSamples(from:to:) union.
-    val hr = repo.hrSamplesUnion(viewModel.deviceId, fromSec, nowSec, limit = 200_000)
-    if (hr.size < 2) return null
-
     // Resting HR: most recent nightly RHR in history, else the detector's own default (60). Byte-faithful
     // to iOS `days.last(where: { restingHr != nil })?.restingHr`.
     val restingHr = days.lastOrNull { it.restingHr != null }?.restingHr
@@ -293,50 +286,54 @@ private suspend fun autoDetectCandidate(
     // candidates detect(...) does (it reuses detect verbatim) plus the inputs / thresholds / per-window why
     // trace, routed to the .workouts-tagged strap log. Zero-cost when off: one SharedPreferences bool read,
     // and detectTrace is only called on that branch, so the default path runs the untraced detect.
-    val candidates = if (com.noop.testcentre.TestCentre.from(context)
-            .active(com.noop.testcentre.TestDomain.WORKOUTS)
-    ) {
-        val (results, trace) = AutoWorkoutDetectorTrace.detectTrace(
-            hr = hr,
-            restingHR = restingHr,
-            gravity = emptyList(),
-            savedWorkouts = saved,
-            path = "autoDetect",
-        )
-        for (line in trace) viewModel.ble.externalLog(line, com.noop.testcentre.TestDomain.WORKOUTS)
-
-        // #2187 PR 1: evaluate the published 12-minute baseline plus proposed 10/15 alternatives in SHADOW.
-        // Use the exact same detector and inputs as the published 12-minute path, but do not feed either
-        // result into the card, persistence, or downstream scoring. Compare against real saved sessions
-        // (manual/imported); legacy computed rows are deliberately not labels. Aggregate local log lines
-        // are the only output and are emitted only while Workouts Test Centre is explicitly active.
-        val labelledSpans = autoDetectLabelledSpans(savedRows)
-        for (policy in autoDetectShadowPolicies()) {
-            val shadow = AutoWorkoutDetector.detect(
+    val diagnostics = com.noop.testcentre.TestCentre.from(context)
+        .active(com.noop.testcentre.TestDomain.WORKOUTS)
+    val candidates = viewModel.scoringHrWindows(fromSec, nowSec).flatMap { window ->
+        val hr = repo.hrSamplesForDevice(window.owner, window.from, window.to, limit = 200_000)
+        if (hr.size < 2) return@flatMap emptyList()
+        if (diagnostics) {
+            val (results, trace) = AutoWorkoutDetectorTrace.detectTrace(
                 hr = hr,
                 restingHR = restingHr,
-                gravity = emptyList(), // preserve the published HR-only input contract in shadow
-                savedWorkouts = emptyList(), // labels must remain visible to the comparison
-                minimumSustainedMinutes = policy,
+                gravity = emptyList(),
+                savedWorkouts = saved,
+                path = "autoDetect",
             )
-            viewModel.ble.externalLog(
-                AutoWorkoutDetectorTrace.shadowComparisonLine(
-                    policy,
-                    shadow,
-                    labelledSpans,
-                    hrForObservability = hr,
-                ),
-                com.noop.testcentre.TestDomain.WORKOUTS,
+            for (line in trace) viewModel.ble.externalLog(line, com.noop.testcentre.TestDomain.WORKOUTS)
+
+            // #2187 PR 1: evaluate the published 12-minute baseline plus proposed 10/15 alternatives in SHADOW.
+            // Use the exact same detector and inputs as the published 12-minute path, but do not feed either
+            // result into the card, persistence, or downstream scoring. Compare against real saved sessions
+            // (manual/imported); legacy computed rows are deliberately not labels. Aggregate local log lines
+            // are the only output and are emitted only while Workouts Test Centre is explicitly active.
+            val labelledSpans = autoDetectLabelledSpans(savedRows)
+            for (policy in autoDetectShadowPolicies()) {
+                val shadow = AutoWorkoutDetector.detect(
+                    hr = hr,
+                    restingHR = restingHr,
+                    gravity = emptyList(), // preserve the published HR-only input contract in shadow
+                    savedWorkouts = emptyList(), // labels must remain visible to the comparison
+                    minimumSustainedMinutes = policy,
+                )
+                viewModel.ble.externalLog(
+                    AutoWorkoutDetectorTrace.shadowComparisonLine(
+                        policy,
+                        shadow,
+                        labelledSpans,
+                        hrForObservability = hr,
+                    ),
+                    com.noop.testcentre.TestDomain.WORKOUTS,
+                )
+            }
+            results
+        } else {
+            AutoWorkoutDetector.detect(
+                hr = hr,
+                restingHR = restingHr,
+                gravity = emptyList(), // HR-only MVP (matches iOS passing motion: nil)
+                savedWorkouts = saved,
             )
         }
-        results
-    } else {
-        AutoWorkoutDetector.detect(
-            hr = hr,
-            restingHR = restingHr,
-            gravity = emptyList(), // HR-only MVP (matches iOS passing motion: nil)
-            savedWorkouts = saved,
-        )
     }
     // Honor BOTH historic dismissal stores. The suggestion MVP wrote exact tokens to SharedPreferences;
     // the durable analytics path wrote overlap-aware markers under each computed source. Read both active
