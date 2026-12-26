@@ -7,7 +7,6 @@ import com.noop.ble.LiveSampleBus
 import com.noop.ble.LiveSampleOutlet
 import com.noop.ble.MuseLiveSamples
 import com.noop.ble.MuseProtocol
-import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -15,11 +14,14 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
-import java.net.InetSocketAddress
-import java.util.concurrent.LinkedBlockingQueue
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -33,28 +35,31 @@ class SessionHubStreamTest {
 
     private data class Received(val method: String, val path: String, val auth: String?, val mime: String?, val body: String)
     private class FakeHub : AutoCloseable {
-        val requests = LinkedBlockingQueue<Received>()
         val code = AtomicInteger(204)
         val redirects = AtomicInteger()
-        private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0).apply {
-            createContext("/ingest") { ex ->
-                ex.use {
-                    requests.add(Received(ex.requestMethod, ex.requestURI.path,
-                        ex.requestHeaders.getFirst("Authorization"), ex.requestHeaders.getFirst("Content-Type"),
-                        ex.requestBody.bufferedReader().readText()))
+        private val server = MockWebServer().apply {
+            dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.path != "/ingest") {
+                        redirects.incrementAndGet()
+                        return MockResponse().setResponseCode(404)
+                    }
                     val status = code.get()
-                    if (status == 307) ex.responseHeaders.add("Location", "/unsafe")
-                    ex.sendResponseHeaders(status, -1)
+                    return MockResponse().setResponseCode(status).apply {
+                        if (status == 307) addHeader("Location", "/unsafe")
+                    }
                 }
             }
-            createContext("/unsafe") { ex ->
-                ex.use { redirects.incrementAndGet(); ex.sendResponseHeaders(204, -1) }
-            }
-            start()
+            start(InetAddress.getByName("127.0.0.1"), 0)
         }
-        val url = hubIngestUrl("http://127.0.0.1:${server.address.port}")!!
-        fun next() = requireNotNull(requests.poll(5, TimeUnit.SECONDS)) { "fake hub received no request" }
-        override fun close() = server.stop(0)
+        val url = hubIngestUrl("http://127.0.0.1:${server.port}")!!
+        fun next(): Received {
+            val request = requireNotNull(server.takeRequest(5, TimeUnit.SECONDS)) { "fake hub received no request" }
+            return Received(request.method.orEmpty(), request.path.orEmpty(), request.getHeader("Authorization"),
+                request.getHeader("Content-Type"), request.body.readUtf8())
+        }
+        fun hasPendingRequest() = server.takeRequest(0, TimeUnit.SECONDS) != null
+        override fun close() = server.close()
     }
 
     @Test fun `one listener batches two straps, four raw EEG channels and an unknown sensor`() = runBlocking {
@@ -137,7 +142,7 @@ class SessionHubStreamTest {
                 sender.close()
                 b.liveSamples.point("hr", 75, "bpm", 7)
                 delay(20)
-                assertTrue(hub.requests.isEmpty())
+                assertFalse(hub.hasPendingRequest())
             } finally {
                 job.cancelAndJoin()
                 sender.close()
