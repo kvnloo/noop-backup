@@ -107,6 +107,8 @@ class StandardHrSource(
     private val onLink: (Boolean) -> Unit = {},
     private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
+    override val liveSamples = LiveSampleOutlet()
+
 
     /** Live instantaneous fitness-sensor metrics surfaced via [sensorSink]. Any field is null when it
      *  isn't available yet (no such sensor, or a first CSC/CPS packet — derived values need two). */
@@ -251,6 +253,7 @@ class StandardHrSource(
         handler.removeCallbacks(retry)
         val delay = 1_000L shl retryCount.coerceAtMost(6)
         retryCount = (retryCount + 1).coerceAtMost(6)
+        liveSamples.link(false)
         onLink(false)
         handler.postDelayed(retry, delay)
     }
@@ -472,6 +475,7 @@ class StandardHrSource(
                     }
                     retryCount = 0
                     gattConnections?.connected(this@StandardHrSource, g)
+                    liveSamples.link(true)
                     onLink(true)
                     log("HR-strap: connected (status=$status) — discovering services")
                     logPolarIdentityOnce(g.device)
@@ -624,6 +628,7 @@ class StandardHrSource(
         val pct = StandardBattery.parse(data) ?: return@guardedCallback
         log("HR-strap: battery $pct%")
         _batteryPct.value = pct
+        liveSamples.point("battery", pct, "%")
         handler.post { guardedCallback("battery-sink") { onBattery(pct) } }
     }
 
@@ -669,12 +674,23 @@ class StandardHrSource(
         val rates = rateComputer.update(reading)
         rates.speedKmh?.let { metrics = metrics.copy(speedKmh = it) }
         rates.crankRpm?.let { metrics = metrics.copy(cadence = it) }
+        val at = System.currentTimeMillis()
+        liveSamples.point("speed", rates.speedKmh ?: reading.speedKmh, "km/h", at)
+        liveSamples.point("cadence", rates.crankRpm ?: reading.runningCadenceSpm,
+            if (rates.crankRpm != null) "rpm" else "steps/min", at)
+        liveSamples.point("power", reading.instantaneousPowerWatts, "W", at)
+        liveSamples.point("distance", reading.totalDistanceM, "m", at)
+        liveSamples.point("wheel_revolutions", reading.cumulativeWheelRevolutions, "rev", at)
+        liveSamples.point("crank_revolutions", reading.cumulativeCrankRevolutions, "rev", at)
+        liveSamples.point("running", reading.isRunning?.let { if (it) 1 else 0 }, "bool", at)
         lastSensorMetrics = metrics
         handler.post { guardedCallback("sensor-sink") { sensorSink(metrics) } }
     }
 
     private fun handleHr(data: ByteArray) = guardedCallback("hr-parse") {
         val parsed = StandardHeartRate.parse(data) ?: return@guardedCallback
+        liveSamples.heart(parsed.hr, parsed.rr)
+        liveSamples.contact(parsed.contact)
         // Log the FIRST sample of a connection only — proof that data is flowing — never every sample.
         if (!loggedFirstHr) {
             loggedFirstHr = true

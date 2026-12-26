@@ -229,6 +229,7 @@ class SourceCoordinatorAdoptionTest {
             sourceOverride = { id, _, link ->
                 linkCallbacks[id] = link
                 object : LiveHrSource {
+                    override val liveSamples = LiveSampleOutlet()
                 override fun scan() = error("unexpected scan")
                 override fun connect(address: String) {
                     events += "connect:$id:$address"

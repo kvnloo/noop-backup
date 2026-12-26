@@ -284,6 +284,8 @@ class WhoopConnectionService : Service() {
      *  register together and unregister together, so one flag covers the pair. */
     private var bluetoothReceiverRegistered = false
 
+    private var sessionHubJob: kotlinx.coroutines.Job? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -304,7 +306,9 @@ class WhoopConnectionService : Service() {
             return START_NOT_STICKY
         }
 
-        (application as NoopApplication).sourceCoordinator.start()
+        val app = application as NoopApplication
+        app.sourceCoordinator.start()
+        if (sessionHubJob == null) sessionHubJob = scope.launch(Dispatchers.IO) { app.sessionHub.runForeground() }
 
         // Listen for the OS Bluetooth radio toggling so turning it off tears the link down at once (#314).
         // Guarded so repeat onStartCommands (every connect / OS restart) don't stack registrations.

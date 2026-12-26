@@ -55,6 +55,8 @@ class MuseSource(
     private val onUnsupported: (String) -> Unit = {},
     private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
+    override val liveSamples = LiveSampleOutlet()
+
 
     private val _discovered = MutableStateFlow<List<HuamiHrSource.DiscoveredDevice>>(emptyList())
     /** Muse headbands seen during a scan. Same row shape as the Huami scanner so the wizard's experimental
@@ -148,6 +150,7 @@ class MuseSource(
             gattConnections?.complete(this, g)
         }
         gatt = null
+        liveSamples.link(false)
         onLink(false)
         resetStream()
         flush()
@@ -161,6 +164,7 @@ class MuseSource(
                 gatt = null
                 runCatching { link.disconnect() }
                 runCatching { link.close() }
+                liveSamples.link(false)
                 onLink(false)
                 log("Muse: connect timed out")
                 scheduleReconnect()
@@ -238,6 +242,7 @@ class MuseSource(
                     retried133 = false
                     retryCount = 0
                     gattConnections?.connected(this@MuseSource, g)
+                    liveSamples.link(true)
                     onLink(true)
                     log("Muse: connected (status=$status) — discovering services")
                     g.discoverServices()
@@ -249,6 +254,7 @@ class MuseSource(
                     flush()
                     if (gatt === g) { runCatching { g.close() }; gatt = null }
                     gattConnections?.complete(this@MuseSource, g)
+                    liveSamples.link(false)
                     onLink(false)
                     val device = lastDevice
                     if (status == GATT_ERROR_133 && !retried133 && device != null && needsPairing.value == null) {
@@ -287,6 +293,10 @@ class MuseSource(
             listOfNotNull(svc.getCharacteristic(MuseProtocol.TELEMETRY), ppg, *eeg.toTypedArray())
                 .forEach { ch -> ops.addLast { enableNotify(it, ch) } }
             queueStart(control, usingPpg)
+            // Subscribe to optional packets after the required stream startup, so a missing
+            // optional characteristic cannot prevent the existing focus/HR stream from starting.
+            MuseLiveSamples.optional.mapNotNull(svc::getCharacteristic)
+                .forEach { ch -> ops.addLast { enableNotify(it, ch) } }
             runNextOp(g)
         }
 
@@ -365,14 +375,33 @@ class MuseSource(
     // MARK: - Data
 
     private fun handle(uuid: UUID, value: ByteArray) {
+        val received = System.currentTimeMillis()
         when (uuid) {
             MuseProtocol.TELEMETRY -> MuseProtocol.decodeBatteryPct(value)?.let { pct ->
+                liveSamples.point("battery", pct, "%", received)
                 handler.post { guarded("battery-sink") { onBattery(pct) } }
             }
-            MuseProtocol.PPG_IR -> MuseProtocol.decodePpg(value)?.let { heartRate.push(it) }?.let(::ingestHr)
+            MuseProtocol.PPG_IR -> MuseProtocol.decodePpg(value)?.let { ppg ->
+                liveSamples.emit { MuseLiveSamples.ppg(ppg, "IR", received) }
+                heartRate.push(ppg)?.let(::ingestHr)
+            }
+            MuseLiveSamples.ambient, MuseLiveSamples.red -> liveSamples.emitAll {
+                val channel = if (uuid == MuseLiveSamples.ambient) "ambient" else "red"
+                listOfNotNull(MuseProtocol.decodePpg(value)?.let { MuseLiveSamples.ppg(it, channel, received) })
+            }
+            MuseLiveSamples.accel, MuseLiveSamples.gyro -> liveSamples.emitAll {
+                MuseLiveSamples.motion(value, if (uuid == MuseLiveSamples.accel) "accel" else "gyro", received)
+            }
+            MuseLiveSamples.aux -> liveSamples.emitAll {
+                listOfNotNull(MuseProtocol.decodeEeg(value)?.let { MuseLiveSamples.eeg(it, "AUX", received) })
+            }
             else -> {
                 val channel = MuseProtocol.EEG.indexOf(uuid)
-                if (channel >= 0) MuseProtocol.decodeEeg(value)?.let { onEeg(channel, it) }
+                if (channel >= 0) MuseProtocol.decodeEeg(value)?.let { packet ->
+                    // Raw channels are independent; loss of one notification must not hide the others.
+                    liveSamples.emit { MuseLiveSamples.eeg(packet, MuseLiveSamples.electrodeNames[channel], received) }
+                    onEeg(channel, packet)
+                }
             }
         }
     }
@@ -395,6 +424,15 @@ class MuseSource(
             val f = focusEstimator.push(DoubleArray(group.size) { ch -> group[ch]!![i] }) ?: continue
             _focus.value = f
             val now = System.currentTimeMillis()
+            liveSamples.point("focus", f.focus, "%", now)
+            liveSamples.point("relaxation", f.relaxation, "%", now)
+            liveSamples.emitAll {
+                listOf(
+                    LiveSample("eeg_band_power", now, listOf(f.theta), "µV²", channel = "theta"),
+                    LiveSample("eeg_band_power", now, listOf(f.alpha), "µV²", channel = "alpha"),
+                    LiveSample("eeg_band_power", now, listOf(f.beta), "µV²", channel = "beta"),
+                )
+            }
             if (now - lastFocusLogMs >= 30_000) {
                 lastFocusLogMs = now
                 log("Muse: focus ${f.focus.toInt()} relaxation ${f.relaxation.toInt()}")
@@ -403,6 +441,7 @@ class MuseSource(
     }
 
     private fun ingestHr(hr: Int) {
+        liveSamples.heart(hr)
         handler.post { guarded("live-sink") { liveSink(hr) } }
         val shouldFlush = synchronized(hrBuffer) {
             hrBuffer.add(HrRow(System.currentTimeMillis() / 1000L, hr))

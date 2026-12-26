@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="session_hub_title">Live Session Hub</string>
+    <string name="session_hub_disclosure">Off by default. Starting sends live sensor readings and device names to your own hub while the background connection service runs. It does not send stored history. Use an HTTPS address on your Tailscale network.</string>
+    <string name="session_hub_address">Hub address (https://…)</string>
+    <string name="session_hub_token">Bearer token</string>
+    <string name="session_hub_token_saved">Bearer token (saved for this address)</string>
+    <string name="session_hub_start">Start streaming</string>
+    <string name="session_hub_stop">Stop streaming</string>
+    <string name="session_hub_resume">Resume background service</string>
+    <string name="session_hub_error_address">Enter an HTTPS hub address or a local IP address for HTTP.</string>
+    <string name="session_hub_error_token">Enter a bearer token for this address, without spaces.</string>
+    <string name="session_hub_error_save">Secure settings could not be read or saved. Check the settings before restarting NOOP.</string>
+    <string name="session_hub_off">Off</string>
+    <string name="session_hub_waiting_service">Waiting for the Bluetooth background service</string>
+    <string name="session_hub_waiting">Waiting for live samples</string>
+    <string name="session_hub_sending">Contacting hub</string>
+    <string name="session_hub_live">Hub acknowledged the last batch</string>
+    <string name="session_hub_retrying">Hub unreachable or rejected the batch; retrying</string>
+    <string name="session_hub_http_code">Hub response: HTTP %1$d</string>
+    <string name="session_hub_drops">Dropped observations: %1$d</string>
+    <string name="session_hub_devices">Devices</string>
+    <string name="session_hub_devices_detail">Stream live readings from all connected devices, regardless of which device you are viewing.</string>
+    <string name="session_hub_no_devices">No live devices available</string>
+    <string name="session_hub_connected">Connected</string>
+    <string name="session_hub_disconnected">Not connected</string>
+    <string name="session_hub_device_counts">%1$d delivered · %2$d dropped · %3$s</string>
+    <string name="session_hub_error_sender">The session sender stopped unexpectedly. Stop and start streaming to reset it.</string>
+</resources>

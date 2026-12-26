@@ -98,6 +98,8 @@ class SourceCoordinator(
     private val releaseWhoop: () -> Unit = stopWhoop,
     initialWhoopId: String? = null,
     private val startRegisteredWhoop: ((PairedDeviceRow) -> Unit)? = null,
+    private val liveSampleBus: LiveSampleBus = LiveSampleBus(),
+    private val whoopLiveSamples: LiveSampleOutlet = LiveSampleOutlet(),
     private val sourceOverride: ((String, PairedDeviceRow?, (Boolean) -> Unit) -> LiveHrSource)? = null,
 ) {
 
@@ -141,7 +143,12 @@ class SourceCoordinator(
     private val _ouraLinkPhase = MutableStateFlow(OuraLiveSource.LinkPhase.DISCONNECTED)
     val ouraLinkPhase: StateFlow<OuraLiveSource.LinkPhase> = _ouraLinkPhase.asStateFlow()
 
-    private data class Wearable(val row: PairedDeviceRow, val driver: LiveHrSource, val route: DeviceSampleRoute)
+    private data class Wearable(val row: PairedDeviceRow, val driver: LiveHrSource,
+        val route: DeviceSampleRoute, val samples: LiveSampleBus.Binding)
+
+    private fun PairedDeviceRow.liveIdentity() = LiveDevice(id,
+        nickname?.takeIf { it.isNotBlank() } ?: listOf(brand, model).filter { it.isNotBlank() }
+            .let { if (model.startsWith(brand, ignoreCase = true)) model else it.joinToString(" ") }.ifBlank { id })
     private val wearables = mutableMapOf<String, Wearable>()
     private val queueOwners = MutableStateFlow<Map<String, Any>>(emptyMap())
     private data class RingReadout(
@@ -372,7 +379,7 @@ class SourceCoordinator(
             ?: preferredWhoopRow(eligible)
         val inPlace = previous != null && owner != null && previous != owner.id &&
             connectedWhoopAddress != null && owner.peripheralId.equals(connectedWhoopAddress, true)
-        if (inPlace) wearables.remove(previous)
+        if (inPlace) wearables.remove(previous)?.samples?.close()
         val wanted = devices.filter { enabled(it) && isLive(it) &&
             (!isWhoop(it) || it.id == owner?.id) }
         val wantedIds = wanted.mapTo(mutableSetOf()) { it.id }
@@ -388,7 +395,10 @@ class SourceCoordinator(
         for (row in wanted) {
             val existing = wearables[row.id]
             if (existing != null && existing.row.sourceKind == row.sourceKind &&
-                (isWhoop(row) || row.sourceKind == SourceKind.oura.name || existing.row.peripheralId.equals(row.peripheralId, true))) continue
+                (isWhoop(row) || row.sourceKind == SourceKind.oura.name || existing.row.peripheralId.equals(row.peripheralId, true))) {
+                existing.samples.device = row.liveIdentity()
+                continue
+            }
             if (existing != null) stopWearable(row.id)
             val session = Any()
             val route = DeviceSampleRoute(row.id)
@@ -398,7 +408,7 @@ class SourceCoordinator(
             try {
                 val source = if (isWhoop) whoopSource(row,
                     attachOnly = (initialReconcile && (previous == null || previous == row.id)) || inPlace, initial = initialReconcile) else makeSource(row.id, row, session, route)
-                wearables[row.id] = Wearable(row, source, route)
+                wearables[row.id] = Wearable(row, source, route, liveSampleBus.attach(source.liveSamples, row.liveIdentity()))
                 if (!isWhoop && row.peripheralId.isNullOrBlank()) {
                     updateReadout(row.id, session) { LiveState(statusNote = "Pair again: device address is missing") }
                 } else startSource(source, row.peripheralId)
@@ -428,6 +438,7 @@ class SourceCoordinator(
 
     private fun whoopSource(row: PairedDeviceRow, attachOnly: Boolean, initial: Boolean): LiveHrSource =
         object : LiveHrSource {
+            override val liveSamples = whoopLiveSamples
             override fun scan() = attach(null)
             override fun connect(address: String) = attach(address)
             private fun attach(address: String?) {
@@ -446,6 +457,7 @@ class SourceCoordinator(
 
     private fun stopWearable(id: String) {
         val wearable = wearables.remove(id) ?: return
+        wearable.samples.close()
         wearableReadouts.update { it - id }
         ringJobs.remove(id)?.cancel()
         rings.remove(id)

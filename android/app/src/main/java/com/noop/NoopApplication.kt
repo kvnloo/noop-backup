@@ -109,6 +109,8 @@ class NoopApplication : Application() {
     }
 
     private val gattConnections by lazy { GattConnectQueue() }
+    private val liveSampleBus = com.noop.ble.LiveSampleBus()
+    internal val sessionHub by lazy { com.noop.sessionhub.SessionHubController(this, liveSampleBus) }
 
     internal suspend fun hrOwnerForWindow(day: String, from: Long, to: Long): String {
         val owners = com.noop.analytics.RegistryDayOwnerSource(deviceRegistry)
@@ -211,6 +213,8 @@ class NoopApplication : Application() {
             initialWhoopId = whoopStartup.first.takeIf { whoopStartup.second },
             whoopQueueOwner = ble,
             whoopState = ble.state,
+            whoopLiveSamples = ble.liveSamples,
+            liveSampleBus = liveSampleBus,
             releaseWhoop = { ble.setWhoopIsActiveDevice(false); ble.releaseStrap() },
         )
     }

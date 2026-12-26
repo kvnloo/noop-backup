@@ -534,6 +534,7 @@ fun SettingsScreen(
     onOpenTestCentre: () -> Unit = {},
     onOpenBackupSync: () -> Unit = {},
     onOpenSelfHostedPush: () -> Unit = {},
+    onOpenSessionHub: () -> Unit = {},
     onOpenStepsCalibration: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -2691,6 +2692,14 @@ fun SettingsScreen(
                 fullWidth = true,
                 onClick = onOpenSelfHostedPush,
             )
+        }
+        SettingsCard(
+            icon = Icons.Filled.CloudSync,
+            title = uiString(R.string.session_hub_title),
+            blurb = uiString(R.string.session_hub_devices_detail),
+        ) {
+            NoopButton(text = uiString(R.string.session_hub_title), kind = NoopButtonKind.Secondary,
+                fullWidth = true, onClick = onOpenSessionHub)
         }
         // --- Experimental · WHOOP 5 / MG --- (hidden when the user is confidently on a 4.0, #22)
         // Developer-only 5/MG controls now live in Test Centre. Keep the implementation below during

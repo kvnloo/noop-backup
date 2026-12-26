@@ -5451,9 +5451,15 @@ class WhoopBleClient(
      * The classifier byte is logged as a NUMBER, never its token name: a strap log is a shareable
      * artefact and no line in it should read like a clinical finding.
      */
-    private fun noteEcgProbeCandidate(frame: ByteArray) {
+    private fun noteEcgProbeCandidate(frame: ByteArray, publishLive: Boolean) {
         if (frame.size < 12) return
         val packet = Whoop5Ecg.r17FromFrame(frame) ?: return
+        if (publishLive && packet.samples.isNotEmpty()) {
+            // No calibrated voltage, sampling rate, or normalized quality is established here.
+            liveSamples.emit {
+                LiveSample("ecg", System.currentTimeMillis(), packet.samples.map(Int::toDouble), "count")
+            }
+        }
         // A TERMINAL frame is kept even past the cap, and ends the run on a grace period rather than on
         // the frame itself. Both halves come from #891: the result, average HR and reason mask populate
         // only on that frame, so the old flat cap kept seconds 1 to 12 and discarded the one frame that
@@ -8686,6 +8692,8 @@ class WhoopBleClient(
     /** #47: the dispatcher decodes each frame ONCE and threads it here, so a live frame is parsed once
      *  instead of twice (this router path + the live-collector flush). `frame` is still passed for the
      *  byte-level sub-decoders. */
+    internal val liveSamples = LiveSampleOutlet()
+
     private fun handleFrame(frame: ByteArray, parsed: com.noop.protocol.ParsedFrame, replayedOffload: Boolean = false) {
         // ONE gate, the verifier's FULL verdict: header checksum, payload CRC32 and structural length
         // together. This used to be two steps — a parse-succeeded flag, then a separate payload-CRC
@@ -8701,7 +8709,7 @@ class WhoopBleClient(
         // Placed after the verifier so bad bytes can never be counted as a candidate, and gated on the
         // window so an ordinary frame pays one boolean. Without this the probe reports zero packets
         // forever and every run reads as "accepted but silent" even while a trace is streaming.
-        if (ecgProbeListening) noteEcgProbeCandidate(frame)
+        if (ecgProbeListening) noteEcgProbeCandidate(frame, publishLive = !replayedOffload)
 
         // Connection test mode: accumulate frames by type and flush ONE `frameTiming` SUMMARY line per
         // rolling window (#1151), instead of a line per frame-TYPE transition — during offloads/command
@@ -8716,6 +8724,15 @@ class WhoopBleClient(
             if (nowMs - connFrameWindowStartMs >= FRAME_TIMING_SUMMARY_WINDOW_MS) flushFrameTimingSummary()
         }
 
+        if (!replayedOffload) {
+            if (parsed.typeName == "REALTIME_DATA") {
+                val hr = parsed.parsed["heart_rate"] as? Int
+                val rr = intArrayValue(parsed.parsed["rr_intervals"]).orEmpty()
+                liveSamples.heart(hr, rr)
+            } else if (parsed.typeName == "REALTIME_RAW_DATA" && connectedFamily == DeviceFamily.WHOOP5) {
+                liveSamples.whoopMotion(frame)
+            }
+        }
         when (parsed.typeName) {
             "REALTIME_DATA" -> {
                 // Reject 0 / out-of-range spikes; only accept physiologically plausible HR.
@@ -9252,6 +9269,8 @@ class WhoopBleClient(
         // usable. Emitted BEFORE the gates below, which is the whole point: a value they drop leaves no
         // other trace. Port of the iOS `HR notify:` line.
         val hrNotifyNowMs = System.currentTimeMillis()
+        liveSamples.heart(hr, rr, hrNotifyNowMs)
+        liveSamples.contact(contact, hrNotifyNowMs)
         if (shouldLogStandardHrNotify(lastStandardHrNotifyLogMs, hrNotifyNowMs)) {
             lastStandardHrNotifyLogMs = hrNotifyNowMs
             log(standardHrNotifyLine(hr, rr.size))
@@ -9293,6 +9312,7 @@ class WhoopBleClient(
 
     /** Single funnel for battery readings (port of LiveState.setBattery). */
     private fun setBattery(pct: Double) {
+        liveSamples.point("battery", pct, "%")
         _state.update { it.copy(batteryPct = pct) }
         // Battery test mode: one tagged (t, soc) line per reading, gated zero-cost when off (the gate is a
         // single SharedPreferences bool read; the formatter below only runs when the mode is on). Rides the

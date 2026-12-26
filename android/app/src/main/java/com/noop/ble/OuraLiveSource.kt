@@ -169,6 +169,8 @@ class OuraLiveSource(
     private val randomKey: () -> IntArray? = { secureRandom16() },
     private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
+    override val liveSamples = LiveSampleOutlet()
+
 
     /**
      * The live outcome of an in-flight adopt (the wizard observes this to leave its Adopting step). Kotlin
@@ -2201,6 +2203,7 @@ class OuraLiveSource(
         for (e in events) when (e) {
             is OuraEvent.Hr -> {
                 val bpm = e.value.bpm
+                liveSamples.heart(bpm, listOfNotNull(e.value.ibiMs.takeIf { it in 250..3000 }))
                 if (bpm in 30..220) {   // physiological gate for the LIVE readout only
                     if (!loggedFirstHr) {
                         loggedFirstHr = true
@@ -2447,6 +2450,13 @@ class OuraLiveSource(
         _ouraWearState.value = s
         if (s != loggedWearState) {
             loggedWearState = s
+            val wear = when (s) {
+                OuraWearState.WORN -> 1
+                OuraWearState.OFF -> 0
+                OuraWearState.CHARGING -> 2
+                OuraWearState.UNKNOWN -> null
+            }
+            liveSamples.point("wear_state", wear, "state")
             when (s) {
                 OuraWearState.WORN -> log("Oura: ring WORN - live HR streaming")
                 OuraWearState.CHARGING -> log("Oura: ring NOT WORN - on charger (HR/IBI paused until removed)")
@@ -2488,6 +2498,7 @@ class OuraLiveSource(
         // Battery is NOT persisted as a stream row here: it carries no ring timestamp, and OuraStreamMapping
         // intentionally drops it (honest: no faked ts). It flows only via the live onBattery path, exactly
         // like the Swift twin.
+        liveSamples.point("battery", pct, "%")
         handler.post { guardedCallback("battery-sink") { onBattery(pct) } }
     }
 

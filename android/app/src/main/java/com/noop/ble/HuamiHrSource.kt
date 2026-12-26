@@ -67,6 +67,8 @@ class HuamiHrSource(
     private val onLink: (Boolean) -> Unit = {},
     private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
+    override val liveSamples = LiveSampleOutlet()
+
 
     /** A Huami-family device seen during a scan (UI affordance). */
     data class DiscoveredDevice(val address: String, val name: String, val rssi: Int)
@@ -164,6 +166,7 @@ class HuamiHrSource(
         handler.removeCallbacks(retry)
         val delay = 1_000L shl retryCount.coerceAtMost(6)
         retryCount = (retryCount + 1).coerceAtMost(6)
+        liveSamples.link(false)
         onLink(false)
         handler.postDelayed(retry, delay)
     }
@@ -239,7 +242,8 @@ class HuamiHrSource(
         if (hrRows.isNotEmpty()) persist(StreamBatch(hr = hrRows, rr = emptyList()), deviceId)
     }
 
-    private fun ingest(hr: Int) {
+    private fun ingest(hr: Int, rr: List<Int> = emptyList()) {
+        liveSamples.heart(hr, rr)
         if (hr !in 30..220) return   // out of range → dropped, never shown / persisted
         if (!loggedFirstHr) {
             loggedFirstHr = true
@@ -286,6 +290,7 @@ class HuamiHrSource(
                 BluetoothProfile.STATE_CONNECTED -> {
                     retryCount = 0
                     gattConnections?.connected(this@HuamiHrSource, g)
+                    liveSamples.link(true)
                     onLink(true)
                     log("Huami: connected (status=$status) — discovering services")
                     g.discoverServices()
@@ -401,16 +406,20 @@ class HuamiHrSource(
         val pct = StandardBattery.parse(data) ?: return@guarded
         log("Huami: battery $pct%")
         _batteryPct.value = pct
+        liveSamples.point("battery", pct, "%")
         handler.post { guarded("battery-sink") { onBattery(pct) } }
     }
 
     private fun handleHr(uuid: UUID, data: ByteArray) = guarded("hr-parse") {
-        val hr = when (uuid) {
-            STD_HEART_RATE_CHAR -> StandardHeartRate.parse(data)?.hr   // standard 0x2A37 layout
-            HUAMI_HEART_RATE_CHAR -> HuamiHeartRate.parse(data)        // Huami custom layout
-            else -> return@guarded
-        } ?: return@guarded                                            // no usable reading → "—", never faked
-        ingest(hr)
+        when (uuid) {
+            STD_HEART_RATE_CHAR -> {
+                val reading = StandardHeartRate.parse(data) ?: return@guarded
+                liveSamples.contact(reading.contact)
+                ingest(reading.hr, reading.rr)
+            }
+            HUAMI_HEART_RATE_CHAR -> HuamiHeartRate.parse(data)?.let { ingest(it) }
+        }
+        Unit
     }
 
     private fun announceNeedsPairing() {

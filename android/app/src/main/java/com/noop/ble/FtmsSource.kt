@@ -59,6 +59,8 @@ class FtmsSource(
     private val onLink: (Boolean) -> Unit = {},
     private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
+    override val liveSamples = LiveSampleOutlet()
+
 
     /** An FTMS machine seen during a scan (UI affordance). */
     data class DiscoveredMachine(val address: String, val name: String, val rssi: Int)
@@ -145,6 +147,7 @@ class FtmsSource(
         handler.removeCallbacks(retry)
         val delay = 1_000L shl retryCount.coerceAtMost(6)
         retryCount = (retryCount + 1).coerceAtMost(6)
+        liveSamples.link(false)
         onLink(false)
         handler.postDelayed(retry, delay)
     }
@@ -230,6 +233,7 @@ class FtmsSource(
                 BluetoothProfile.STATE_CONNECTED -> {
                     retryCount = 0
                     gattConnections?.connected(this@FtmsSource, g)
+                    liveSamples.link(true)
                     onLink(true)
                     log("FTMS: connected (status=$status) — discovering services")
                     g.discoverServices()
@@ -333,12 +337,26 @@ class FtmsSource(
         val pct = StandardBattery.parse(data) ?: return@guarded
         log("FTMS: battery $pct%")
         _batteryPct.value = pct
+        liveSamples.point("battery", pct, "%")
         handler.post { guarded("battery-sink") { onBattery(pct) } }
     }
 
     private fun handleMachine(uuid: UUID, data: ByteArray) = guarded("machine-parse") {
         val kind = MACHINE_CHARS.firstOrNull { it.first == uuid }?.second ?: return@guarded
         val reading = FitnessMachine.decode(kind.uuid16, data) ?: return@guarded
+        val at = System.currentTimeMillis()
+        liveSamples.heart(reading.heartRate, t = at)
+        liveSamples.point("speed", reading.speedKmh, "km/h", at)
+        val cadenceUnit = when (kind) {
+            FitnessMachine.MachineKind.INDOOR_BIKE -> "rpm"
+            FitnessMachine.MachineKind.ROWER -> "strokes/min"
+            else -> "steps/min"
+        }
+        liveSamples.point("cadence", reading.cadence, cadenceUnit, at)
+        liveSamples.point("power", reading.powerWatts, "W", at)
+        liveSamples.point("distance", reading.distanceM, "m", at)
+        liveSamples.point("energy", reading.totalEnergyKcal, "kcal", at)
+        liveSamples.point("elapsed", reading.elapsedTimeSec, "s", at)
         if (!loggedFirstReading) {
             loggedFirstReading = true
             log("FTMS: receiving ${reading.kind.displayName} data — first reading" +
