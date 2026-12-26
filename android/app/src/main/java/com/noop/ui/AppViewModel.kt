@@ -345,6 +345,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * device becomes active. The sinks are no-ops; the wizard only reads its `discovered` / `scanning`
      * StateFlows. Mirrors the macOS AddDeviceWizard's throwaway HuamiHRSource(feedsLive: false).
      */
+    /** A DISCOVERY-ONLY EXPERIMENTAL [com.noop.ble.MuseSource] for the Add-Muse wizard; same throwaway
+     *  contract as [makeHuamiScanner]. */
+    fun makeMuseScanner(): com.noop.ble.MuseSource =
+        com.noop.ble.MuseSource(
+            context = appContext,
+            deviceId = "scan-preview",
+            liveSink = { },
+            log = { ble.externalLog(it) },
+        )
+
     fun makeHuamiScanner(): com.noop.ble.HuamiHrSource =
         com.noop.ble.HuamiHrSource(
             context = appContext,

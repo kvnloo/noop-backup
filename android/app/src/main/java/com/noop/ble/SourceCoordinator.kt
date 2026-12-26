@@ -444,6 +444,19 @@ class SourceCoordinator(
                 )
             }
             SourceKind.oura.name -> makeOuraSource(id, ctx, row)
+            SourceKind.muse.name -> {
+                val repo = requireNotNull(repository) { "SourceCoordinator.repository is required to persist Muse samples" }
+                MuseSource(
+                    context = ctx,
+                    deviceId = id,
+                    liveSink = { hr -> liveSink(hr, emptyList()) },   // PPG-estimated HR → the live recorder
+                    persist = { batch: StreamBatch, deviceId: String ->
+                        scope.launch { runCatching { repo.insert(batch, deviceId) } }
+                    },
+                    log = straplog,
+                    onBattery = batterySink,
+                )
+            }
             else -> {
                 val repo = requireNotNull(repository) { "SourceCoordinator.repository is required to persist strap samples" }
                 StandardHrSource(

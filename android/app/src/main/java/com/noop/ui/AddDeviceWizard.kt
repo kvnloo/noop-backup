@@ -92,7 +92,7 @@ private enum class DeviceType {
     Whoop5MG, Whoop4, HrStrap, GymEquipment,
     // EXPERIMENTAL tier - best-effort, clean-room, can't be hardware-verified here. Each fails to an
     // honest message and never fabricates data.
-    Amazfit, MiBand, Garmin, Oura;
+    Amazfit, MiBand, Garmin, Oura, Muse;
 
     val isWhoop: Boolean get() = this == Whoop4 || this == Whoop5MG
     val whoopModel: WhoopModel?
@@ -103,7 +103,7 @@ private enum class DeviceType {
         }
 
     /** True for the EXPERIMENTAL tier (shown under a clearly-labelled "Experimental" heading). */
-    val isExperimental: Boolean get() = this == Amazfit || this == MiBand || this == Garmin || this == Oura
+    val isExperimental: Boolean get() = experimentalBrand != null
 
     /** The experimental-tier brand this type registers as, or null for the non-experimental types
      *  (WHOOP / generic strap / gym). Bridges the type picker to the [com.noop.data.DeviceBrandCatalog]
@@ -114,6 +114,7 @@ private enum class DeviceType {
             MiBand -> ExperimentalBrand.MI_BAND
             Garmin -> ExperimentalBrand.GARMIN
             Oura -> ExperimentalBrand.OURA
+            Muse -> ExperimentalBrand.MUSE
             else -> null
         }
 
@@ -127,6 +128,7 @@ private enum class DeviceType {
             MiBand -> "Xiaomi Mi Band"
             Garmin -> "Garmin watch"
             Oura -> "Oura ring"
+            Muse -> "Muse headband"
         }
 }
 
@@ -194,6 +196,9 @@ fun AddDeviceWizard(
     // GATT, never the WHOOP client; no-op persist/live, null key). The wizard reads only its `discovered` /
     // `scanning` flows; the SourceCoordinator owns the real connect once the adopted ring becomes active.
     val ouraScanner = remember { viewModel.makeOuraScanner() }
+    // Discovery-only EXPERIMENTAL Muse scanner. Its rows share the Huami row shape, so the Huami pick and
+    // register path below serve it too (brand, id prefix and routing come from type.experimentalBrand).
+    val museScanner = remember { viewModel.makeMuseScanner() }
 
     fun startScan(t: DeviceType) {
         when {
@@ -201,6 +206,7 @@ fun AddDeviceWizard(
             t == DeviceType.GymEquipment -> ftmsScanner.scan()
             t == DeviceType.Amazfit || t == DeviceType.MiBand -> huamiScanner.scan()
             t == DeviceType.Oura -> ouraScanner.scan()
+            t == DeviceType.Muse -> museScanner.scan()
             else -> hrScanner.scan()   // HrStrap AND Garmin (Broadcast HR is the standard 0x180D path)
         }
     }
@@ -211,6 +217,7 @@ fun AddDeviceWizard(
         ftmsScanner.stopScan()
         huamiScanner.stopScan()
         ouraScanner.stop()
+        museScanner.stopScan()
     }
 
     // Belt-and-braces: stop whichever scan is live whenever the wizard leaves composition.
@@ -263,7 +270,8 @@ fun AddDeviceWizard(
         type == DeviceType.GymEquipment -> "Gym equipment"
         // Experimental non-Oura types (Amazfit / Mi Band / Garmin) take their stored brand string from the
         // catalog via the type->brand bridge. Oura confirms with its detected generation label elsewhere.
-        type == DeviceType.Amazfit || type == DeviceType.MiBand || type == DeviceType.Garmin ->
+        type == DeviceType.Amazfit || type == DeviceType.MiBand || type == DeviceType.Garmin ||
+            type == DeviceType.Muse ->
             type!!.experimentalBrand!!.displayBrand
         pickedStrap != null -> brandGuess(pickedStrap!!.name)
         else -> "Heart-rate strap"
@@ -541,8 +549,21 @@ fun AddDeviceWizard(
                                 },
                                 onRescan = { ftmsScanner.scan() },
                             )
+                            t == DeviceType.Muse -> HuamiPickStep(
+                                discovered = museScanner.discovered,
+                                scanning = museScanner.scanning,
+                                onSelect = { dev ->
+                                    pickedHuami = dev
+                                    pickedWhoop = null; pickedStrap = null; pickedMachine = null
+                                    nameDraft = dev.name
+                                    museScanner.stopScan()
+                                    step = WizardStep.Confirm
+                                },
+                                onRescan = { museScanner.scan() },
+                            )
                             t == DeviceType.Amazfit || t == DeviceType.MiBand -> HuamiPickStep(
-                                scanner = huamiScanner,
+                                discovered = huamiScanner.discovered,
+                                scanning = huamiScanner.scanning,
                                 onSelect = { dev ->
                                     pickedHuami = dev
                                     pickedWhoop = null; pickedStrap = null; pickedMachine = null
@@ -728,6 +749,9 @@ private fun TypeStep(onPick: (DeviceType) -> Unit) {
         TypeRow(Icons.Filled.Watch, DeviceType.Garmin.title, "Uses the watch's Broadcast Heart Rate. We'll show you how.") {
             onPick(DeviceType.Garmin)
         }
+        TypeRow(Icons.Filled.GraphicEq, DeviceType.Muse.title, "Muse 2 / Muse S. EEG focus and heart rate from its pulse sensor. Help us test.") {
+            onPick(DeviceType.Muse)
+        }
 
         WhoopFirstNote()
     }
@@ -846,7 +870,7 @@ private fun PrepStep(type: DeviceType, onScan: () -> Unit) {
                 when {
                     type.isWhoop || type == DeviceType.Garmin -> Icons.Filled.Watch
                     type == DeviceType.GymEquipment -> Icons.AutoMirrored.Filled.DirectionsRun
-                    type == DeviceType.Amazfit || type == DeviceType.MiBand -> Icons.Filled.GraphicEq
+                    type == DeviceType.Amazfit || type == DeviceType.MiBand || type == DeviceType.Muse -> Icons.Filled.GraphicEq
                     type == DeviceType.Oura -> Icons.Filled.FileDownload
                     else -> Icons.Filled.FavoriteBorder
                 },
@@ -947,6 +971,11 @@ private fun prepInstructions(type: DeviceType): List<String> = when (type) {
         "Experimental: if your band needs pairing, we'll tell you honestly rather than show a fake reading.",
     )
     DeviceType.Garmin -> com.noop.ble.GarminBroadcast.broadcastHint
+    DeviceType.Muse -> listOf(
+        "Turn the Muse on and put it on. Close the Muse app so the headband isn't connected to it.",
+        "NOOP reads the classic Muse protocol (Muse 2, Muse S Gen 1): EEG focus, plus heart rate from the pulse sensor when the signal is clear.",
+        "Experimental: when the pulse isn't clear NOOP shows no heart rate rather than a guess.",
+    )
     // Oura runs the factory-reset-and-adopt prep inside OuraFlow (ouraPrepInstructions), so this generic
     // branch is unreached for Oura; kept for the exhaustive when.
     DeviceType.Oura -> ouraPrepInstructions
@@ -1025,12 +1054,13 @@ private fun FtmsPickStep(
 
 @Composable
 private fun HuamiPickStep(
-    scanner: com.noop.ble.HuamiHrSource,
+    discovered: kotlinx.coroutines.flow.StateFlow<List<com.noop.ble.HuamiHrSource.DiscoveredDevice>>,
+    scanning: kotlinx.coroutines.flow.StateFlow<Boolean>,
     onSelect: (com.noop.ble.HuamiHrSource.DiscoveredDevice) -> Unit,
     onRescan: () -> Unit,
 ) {
-    val discovered by scanner.discovered.collectAsStateWithLifecycle()
-    val scanning by scanner.scanning.collectAsStateWithLifecycle()
+    val discovered by discovered.collectAsStateWithLifecycle()
+    val scanning by scanning.collectAsStateWithLifecycle()
     PickList(searching = scanning, isEmpty = discovered.isEmpty(), onRescan = onRescan) {
         discovered.sortedByDescending { it.rssi }.forEach { dev ->
             DiscoveredRow(

@@ -74,7 +74,9 @@ enum class DeviceStatus { active, paired, archived }
 // `fileImport` (a whole-day WHOOP CSV export) so the day-owner resolver ranks it BELOW day-spanning
 // imports — a 90-minute ride must never displace a full-day source with HR for the same day. It owns a
 // day only when nothing else has data (a strap-less day). Additive: only the activity-file importer writes it.
-enum class SourceKind { liveBLE, historyBLE, cloudImport, fileImport, ftms, huami, oura, activityFile }
+// `muse` = an EXPERIMENTAL Interaxon Muse headband (classic protocol: Muse 2, Muse S Gen 1). [com.noop.ble.MuseSource]
+// streams its EEG (focus / relaxation) and a best-effort heart rate from its PPG. Additive, no migration.
+enum class SourceKind { liveBLE, historyBLE, cloudImport, fileImport, ftms, huami, oura, activityFile, muse }
 
 /** A canonical metric a source can provide — drives capability-aware UI + the day-owner resolver.
  *  Stored as the enum name (Swift `Metric` rawValue) inside the comma-joined `capabilities` string. */

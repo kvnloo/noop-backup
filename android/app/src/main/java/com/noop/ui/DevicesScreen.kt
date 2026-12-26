@@ -1735,7 +1735,7 @@ internal fun displayName(device: PairedDeviceRow): String {
  *  generic straps read as a heart-rate strap. */
 private fun deviceIcon(device: PairedDeviceRow): ImageVector = when {
     device.sourceKind == SourceKind.ftms.name -> Icons.AutoMirrored.Filled.DirectionsRun
-    device.sourceKind == SourceKind.huami.name -> Icons.Filled.GraphicEq
+    device.sourceKind == SourceKind.huami.name || device.sourceKind == SourceKind.muse.name -> Icons.Filled.GraphicEq
     device.sourceKind == SourceKind.oura.name -> Icons.Filled.Circle
     SourceCoordinator.isWhoop(device) -> Icons.Filled.Watch
     else -> Icons.Filled.FavoriteBorder
@@ -1776,6 +1776,17 @@ private fun deviceProfile(device: PairedDeviceRow): DeviceCapabilityProfile {
             footnote = "Experimental: live heart rate where the band exposes it. Some bands need a pairing " +
                 "we can't do yet. NOOP will say so honestly and never show a made-up number. No sleep, " +
                 "recovery, skin temp, SpO₂ or steps.",
+        )
+    }
+    // EXPERIMENTAL Muse headband: EEG focus + a best-effort PPG heart rate.
+    if (device.sourceKind == SourceKind.muse.name) {
+        return DeviceCapabilityProfile(
+            displayModel = "Muse headband (experimental)",
+            captures = "EEG focus · Heart rate* (from the forehead pulse sensor)",
+            powers = "Powers the live console + Effort. No Charge, Rest or Sleep",
+            footnote = "Experimental: classic Muse protocol (Muse 2, Muse S Gen 1). * Heart rate is estimated " +
+                "from the pulse sensor and shows nothing when the signal isn't clear. No sleep, recovery, " +
+                "skin temp, SpO₂ or steps.",
         )
     }
     // EXPERIMENTAL locally-adopted Oura ring (gen 3/4/5). The gen is carried on `model` ("Oura Ring

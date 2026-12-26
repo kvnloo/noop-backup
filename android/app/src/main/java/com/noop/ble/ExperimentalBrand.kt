@@ -25,7 +25,9 @@ enum class ExperimentalBrand(val displayBrand: String) {
     GARMIN("Garmin"),
     /** Oura ring. No open live health stream — proprietary, syncs to Oura's app. The driver makes the
      *  detection attempt, then points honestly at file import. */
-    OURA("Oura");
+    OURA("Oura"),
+    /** Interaxon Muse headband (classic protocol). Best-effort live HR from its PPG plus EEG focus. */
+    MUSE("Muse");
 
     /** Whether this brand can stream LIVE heart rate at all, derived from the catalog (false for Oura — no
      *  open live stream — so the wizard routes it to import). false if the catalog row is somehow missing. */

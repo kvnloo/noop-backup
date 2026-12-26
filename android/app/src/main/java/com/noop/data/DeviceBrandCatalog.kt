@@ -47,6 +47,10 @@ object DeviceBrandCatalog {
             SourceKind.liveBLE, "garmin", canStreamLiveHR = true, isExperimentalTier = true),
         DeviceBrandSpec("Oura", listOf("oura"),
             SourceKind.oura, "oura", canStreamLiveHR = false, isExperimentalTier = true),
+        // Interaxon Muse headband (Muse 2 / Muse S Gen 1 advertise "Muse-XXXX" / "MuseS-XXXX"). Live HR is a
+        // best-effort estimate from its forehead PPG; it also streams EEG focus.
+        DeviceBrandSpec("Muse", listOf("muse"),
+            SourceKind.muse, "muse", canStreamLiveHR = true, isExperimentalTier = true),
         // Shipped generic HR straps — standard 0x180D broadcast, labelled for display only.
         DeviceBrandSpec("Polar", listOf("polar"),
             SourceKind.liveBLE, "strap", canStreamLiveHR = true, isExperimentalTier = false),
