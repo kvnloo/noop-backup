@@ -211,6 +211,81 @@ class SourceCoordinatorAdoptionTest {
         migrateOuraInstallKey = { _, _ -> },
     )
 
+    private class WearablesHarness(private val failingId: String? = null) {
+        val dao = FakeRegistryDao()
+        val events = mutableListOf<String>()
+        val coordinator = SourceCoordinator(
+            context = null, registry = DeviceRegistry(dao, object : DeviceRegistry.Transactor {
+                override suspend fun <R> run(block: suspend () -> R): R = block()
+            }), repository = null, liveSink = { _, _ -> },
+            startWhoop = { events += "start-whoop" }, stopWhoop = { events += "stop-whoop" },
+            scope = CoroutineScope(Dispatchers.Unconfined), log = {},
+            sourceOverride = { id, _ -> object : LiveHrSource {
+                override fun scan() = error("unexpected scan")
+                override fun connect(address: String) {
+                    events += "connect:$id:$address"
+                    check(id != failingId) { "synthetic connection failure" }
+                }
+                override fun stop() { events += "stop:$id" }
+            } },
+        )
+        suspend fun focus(id: String): Boolean {
+            dao.demoteActive()
+            dao.promote(id, 0L)
+            return coordinator.reconcileActiveDevice(id)
+        }
+    }
+
+    private fun wearables(failingId: String? = null) = WearablesHarness(failingId).apply {
+        dao.devices["my-whoop"] = whoopRow("my-whoop", null)
+        dao.devices["ring"] = strapRow("ring", "AA:BB:CC:DD:EE:02").copy(sourceKind = SourceKind.oura.name)
+        dao.devices["headband"] = strapRow("headband", "AA:BB:CC:DD:EE:03").copy(sourceKind = SourceKind.muse.name)
+    }
+
+    @Test
+    fun selectingEachWearableDoesNotChurnTheOtherLinks() = runBlocking {
+        val h = wearables()
+        assertTrue(h.focus("my-whoop"))
+        assertTrue(h.focus("ring"))
+        assertTrue(h.focus("headband"))
+        assertTrue(h.focus("my-whoop"))
+        assertEquals(listOf("connect:ring:AA:BB:CC:DD:EE:02", "connect:headband:AA:BB:CC:DD:EE:03"), h.events)
+    }
+
+    @Test
+    fun failedRingDoesNotStopWhoopOrPreventMuseFromStarting() = runBlocking {
+        val h = wearables(failingId = "ring")
+        assertFalse(h.focus("ring"))
+        assertTrue(h.focus("headband"))
+        assertTrue("Muse must start despite a failed ring", "connect:headband:AA:BB:CC:DD:EE:03" in h.events)
+        assertFalse("WHOOP must remain operational", "stop-whoop" in h.events)
+        assertFalse("Muse must not be stopped to retry the ring", "stop:headband" in h.events)
+    }
+
+    @Test
+    fun archivedNonFocusedDeviceStopsWithoutChurningOtherLinks() = runBlocking {
+        val h = wearables()
+        assertTrue(h.focus("ring"))
+        assertTrue(h.focus("headband"))
+        h.events.clear()
+        h.dao.archiveDevice("ring")
+        assertTrue(h.coordinator.reconcileRegistry())
+        assertEquals(listOf("stop:ring"), h.events)
+    }
+
+    @Test
+    fun archivingFocusedRingRetainsAnAlreadyConnectedNonLegacyWhoop() = runBlocking {
+        val h = wearables()
+        h.dao.devices["whoop-a"] = whoopRow("whoop-a", "AA:BB:CC:DD:EE:01")
+        assertTrue(h.focus("whoop-a"))
+        assertTrue(h.focus("ring"))
+        h.events.clear()
+        h.dao.archiveDevice("ring")
+        assertTrue(h.coordinator.reconcileRegistry())
+        assertEquals("whoop-a", h.coordinator.activeDeviceId.value)
+        assertEquals(listOf("stop:ring"), h.events)
+    }
+
     @Test
     fun awaitedReconcileReturnsTrueAfterSuccessIncludingSameId() = runBlocking {
         val dao = FakeRegistryDao().apply {

@@ -95,7 +95,8 @@ private val LIVE_HERO_RADIUS: Dp = 26.dp
 
 @Composable
 fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
-    val live by viewModel.live.collectAsStateWithLifecycle()
+    val strapLive by viewModel.live.collectAsStateWithLifecycle()
+    val wearableLive by viewModel.focusedWearableLive.collectAsStateWithLifecycle(initialValue = null)
     // #628: the Oura ring's live wear/charge state (null for WHOOP / before evidence). Preferred by the
     // "Worn" stat below, so removing the ring or putting it on the charger flips it instead of lingering.
     val ouraWear by viewModel.ouraWearState.collectAsStateWithLifecycle()
@@ -106,7 +107,11 @@ fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
     // to fill regardless of the active device.
     val activeIsOura by viewModel.activeIsOura.collectAsStateWithLifecycle()
     val ringPhase by viewModel.ouraLinkPhase.collectAsStateWithLifecycle()
-    val bpm by viewModel.bpm.collectAsStateWithLifecycle()
+    val activeIsMuse by viewModel.activeIsMuse.collectAsStateWithLifecycle()
+    val showWearable = activeIsOura || activeIsMuse
+    val live = if (showWearable) wearableLive ?: LiveState() else strapLive
+    val strapBpm by viewModel.bpm.collectAsStateWithLifecycle()
+    val bpm = if (showWearable) live.heartRate else strapBpm
     val selectedModel by viewModel.selectedModel.collectAsStateWithLifecycle()
     // Active band name (MW-6) — names the band whose live data the console shows; falls back to "WHOOP".
     val activeDeviceName by viewModel.activeDeviceName.collectAsStateWithLifecycle()
@@ -127,6 +132,8 @@ fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
     // REQUESTS it (rather than silently doing nothing), then connects once allowed. Shared with
     // Settings → Re-scan via rememberRequestScan so no entry point can forget the gate (issue #1).
     val requestConnect = rememberRequestScan { viewModel.connect() }
+    val requestRingReconnect = rememberRequestScan { viewModel.reconnectOuraRing() }
+    val requestMuseReconnect = rememberRequestScan { viewModel.reconnectMuse() }
 
     // Keep the realtime HR stream on while this screen is visible (ref-counted in the ViewModel, so
     // navigating to Health Monitor — which also wants it — doesn't stop it). Refresh battery on bond.
@@ -239,8 +246,8 @@ fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
         // Console header — the pill + a connection-mode badge (+ a live SYNCING badge during a history
         // offload), with battery / worn / last-sync stats. Mirrors the macOS consoleHeader.
         item {
-        ConsoleHeader(live = live, activeConnection = activeConnection, ouraWear = ouraWear,
-            activeIsWhoop = activeIsWhoop, ouraBatteryPct = ouraBatteryPct)
+        ConsoleHeader(live = live, activeConnection = activeConnection, ouraWear = ouraWear.takeIf { activeIsOura },
+            activeIsWhoop = activeIsWhoop || activeIsMuse, ouraBatteryPct = ouraBatteryPct.takeIf { activeIsOura })
         }
 
         // Primary Connect affordance, surfaced ABOVE the fold whenever there's no link — the real
@@ -261,8 +268,12 @@ fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
         // — the same "no link yet" slot the WHOOP callout fills.
         if (activeIsOura && ringPhase != com.noop.ble.OuraLiveSource.LinkPhase.AUTHENTICATED) {
             item {
-            RingConnectCallout(phase = ringPhase, onReconnect = { viewModel.reconnectOuraRing() })
+            RingConnectCallout(phase = ringPhase, onReconnect = { requestRingReconnect() })
             }
+        }
+
+        if (activeIsMuse && !live.connected) {
+            item { OfflineConnectCallout(scanning = live.scanning, onConnect = { requestMuseReconnect() }) }
         }
 
         // Why it's in this state and what to try (permission, strap busy, not found…).
@@ -667,7 +678,7 @@ fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
         } else if (activeIsOura) {
         item {
         RingControls(phase = ringPhase, streaming = live.connected && live.streamingLiveHR,
-            onReconnect = { viewModel.reconnectOuraRing() })
+            onReconnect = { requestRingReconnect() })
         }
         }
 

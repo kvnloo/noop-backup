@@ -5,6 +5,7 @@ import android.content.Context
 import androidx.annotation.PluralsRes
 import androidx.annotation.StringRes
 import android.util.Log
+import com.noop.ble.GattConnectQueue
 import com.noop.ble.SourceCoordinator
 import com.noop.ble.SourceIdentity
 import com.noop.ble.WhoopBleClient
@@ -15,6 +16,9 @@ import com.noop.data.WhoopRepository
 import com.noop.ui.NoopPrefs
 import com.noop.ui.AppLanguagePrefs
 import com.noop.push.SelfHostedPushScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -105,62 +109,47 @@ class NoopApplication : Application() {
         if (newId.isNotEmpty() && newId != activeDeviceId) activeDeviceId = newId
     }
 
-    /**
-     * The id the BLE client should stamp WHOOP samples with at startup (#1881).
-     *
-     * [activeDeviceId] answers "which device did the user select", which is NOT the same question once a
-     * non-WHOOP device can be active: handing it to the client made every WHOOP live sample and historical
-     * chunk persist under, say, an Oura ring. `adoptSourceIdentity` corrects the id when a strap actually
-     * connects, but not for the window between construction and that connect, so the wrong value must not
-     * be adopted in the first place.
-     *
-     * Fail-open: an unreadable registry or an unclassifiable row keeps today's behaviour. Only a
-     * POSITIVELY non-WHOOP active device falls back to the legacy id. Swift twin: `BLEManager.bootstrapStore`.
-     */
-    private fun whoopStartupDeviceId(): String {
+    private val gattConnections by lazy { GattConnectQueue() }
+
+    /** Focus and WHOOP sample attribution are independent when a ring or headband is selected. */
+    private fun resolveWhoopStartup(): Triple<String, Boolean, Boolean> {
         val id = activeDeviceId
-        val rows = runCatching { runBlocking { deviceRegistry.all() } }.getOrNull() ?: return id
-        val row = rows.firstOrNull { it.id == id } ?: return id
-        return if (SourceIdentity.isWhoop(row)) id else WhoopBleClient.DEFAULT_DEVICE_ID
+        val rows = runCatching { runBlocking { deviceRegistry.all() } }.getOrNull()
+        val row = rows?.firstOrNull { it.id == id }
+        if (row == null || SourceIdentity.isWhoop(row)) return Triple(id, true, true)
+        if (!SourceCoordinator.isConcurrent(row)) return Triple(WhoopBleClient.DEFAULT_DEVICE_ID, false, false)
+        val savedAddress = NoopPrefs.lastDevice(applicationContext)?.first
+        val whoop = rows.firstOrNull { savedAddress != null && it.peripheralId.equals(savedAddress, true) &&
+            SourceIdentity.isWhoop(it) && it.status != com.noop.data.DeviceStatus.archived.name }
+            ?: SourceCoordinator.preferredWhoopRow(rows)
+        return Triple(whoop?.id ?: WhoopBleClient.DEFAULT_DEVICE_ID, true, false)
     }
+
+    private val whoopStartup by lazy { resolveWhoopStartup() }
 
     /** Process-wide BLE client. Owns the GATT connection and outlives any single Activity/ViewModel. */
     val ble: WhoopBleClient by lazy {
-        val startupId = whoopStartupDeviceId()
+        val (startupId, allowWhoop, focusWhoop) = whoopStartup
         WhoopBleClient(
             applicationContext,
             repository = repository,
             deviceId = startupId,
+            gattConnections = gattConnections,
             successfulOffloadSink = {
                 SelfHostedPushScheduler.enqueueAfterSuccessfulOffload(applicationContext)
             },
         ).apply {
             // #1881: the same fact seeds the connect gate, closing the launch race where the radio can
             // reach the WHOOP flow before SourceCoordinator has wired up and asserted it.
-            if (startupId != activeDeviceId) setWhoopIsActiveDevice(false)
+            if (!allowWhoop) setWhoopIsActiveDevice(false)
+            setWhoopFocused(focusWhoop)
             // Apply the persisted "Debug logging" preference at the composition root so the low-level
             // client never has to read the UI/prefs layer. Default OFF — see WhoopBleClient.debugLogcat.
             debugLogcat = NoopPrefs.debugLogging(applicationContext)
         }
     }
 
-    /**
-     * Multi-source coordinator (Phase 1B): runs exactly one device's live BLE at a time, driven by the
-     * registry's active device id. DORMANT whenever the active device is the WHOOP (the default and every
-     * single-WHOOP install), so the existing WHOOP flow is untouched. Only when a non-WHOOP generic HR
-     * strap becomes active does it pause WHOOP and run the isolated [com.noop.ble.StandardHrSource].
-     *
-     * Wired to the EXISTING [ble] entry points via closures — it never touches [WhoopBleClient]
-     * internals. Strap live HR is pushed into the same [ble] state flow the UI observes via
-     * [WhoopBleClient.publishExternalLiveHr]. [SourceCoordinator.start] reconciles once against the
-     * current active id at launch (a no-op for a single-WHOOP install); the Devices screen (next task)
-     * calls [SourceCoordinator.onActiveDeviceChanged] after a setActive.
-     *
-     * Multi-WHOOP identity adoption: AppViewModel's init collects [WhoopBleClient.connectedPeripheralAddress]
-     * (distinctUntilChanged) into [SourceCoordinator.connectedPeripheralChanged] — the Kotlin analogue of
-     * macOS wiring `BLEManager.connectedPeripheralUUID` into the coordinator's adoption sink. Kept beside
-     * the other `ble`-flow collectors there (this Application owns no CoroutineScope of its own).
-     */
+    /** Owns the independent ring/headband links; the WHOOP client retains its own lifecycle. */
     val sourceCoordinator: SourceCoordinator by lazy {
         SourceCoordinator(
             context = applicationContext,
@@ -189,6 +178,10 @@ class NoopApplication : Application() {
             // A generic strap's standard battery (0x180F) → the same live battery field the WHOOP uses.
             batterySink = { pct -> ble.publishExternalBattery(pct) },
             initialActiveDeviceId = activeDeviceId,
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
+            gattConnections = gattConnections,
+            setWhoopFocused = { ble.setWhoopFocused(it) },
+            initialWhoopId = whoopStartup.first.takeIf { whoopStartup.second && !whoopStartup.third },
         )
     }
 

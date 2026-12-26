@@ -167,6 +167,7 @@ class OuraLiveSource(
      * on RNG failure (then provisioning stays honest rather than installing a weak key).
      */
     private val randomKey: () -> IntArray? = { secureRandom16() },
+    private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
 
     /**
@@ -1264,11 +1265,30 @@ class OuraLiveSource(
     }
 
     private fun connectToDevice(device: BluetoothDevice) {
+        val queue = gattConnections
+        if (queue == null) { connectToDeviceNow(device); return }
+        queue.submit(this, abort = { if (gatt === it) connectWatchdogRunnable.run() }) {
+            if (intentionalDisconnect) null else try {
+                connectToDeviceNow(device)
+            } catch (e: Exception) {
+                log("Oura: connect setup failed (${e.javaClass.simpleName})")
+                _linkPhase.value = LinkPhase.DISCONNECTED
+                scheduleReconnect()
+                null
+            }
+        }
+    }
+
+    private fun connectToDeviceNow(device: BluetoothDevice): BluetoothGatt? {
         lastDevice = device   // remembered so a status-133 disconnect can auto-retry the same ring
         log("Oura: connecting to ${device.address}")
         _linkPhase.value = LinkPhase.CONNECTING
         // Tear down any prior link first so we never run two GATTs for this source.
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
+        gatt?.let { previous ->
+            runCatching { previous.disconnect() }
+            runCatching { previous.close() }
+        }
+        gatt = null
         // A fresh driver per connection: the app key is session-scoped (the proof handshake re-runs on
         // every connection), and a key provisioned since the last attempt is picked up here. allowKeyInstall
         // is wired straight from the connection's adoptIntent so the dangerous 0x24 write is reachable ONLY
@@ -1340,12 +1360,15 @@ class OuraLiveSource(
         // Start a connect watchdog: if the GATT connection doesn't progress to STATE_CONNECTED within
         // CONNECT_WATCHDOG_MS, tear it down and retry (or report failure). This prevents the "connecting"
         // state from stalling indefinitely when the ring is held by another central.
-        startConnectWatchdog()
+        if (gattConnections == null) startConnectWatchdog()
         // connectGatt can throw (SecurityException if BLUETOOTH_CONNECT was revoked mid-session,
         // IllegalArgumentException on a stale device) - never let that crash the app; a failed start
         // simply leaves the previous source in place (mirrors [StandardHrSource]).
         gatt = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (gattConnections != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M_MASK, handler)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             } else {
                 @Suppress("DEPRECATION")
@@ -1356,13 +1379,22 @@ class OuraLiveSource(
             cancelConnectWatchdog()
             null
         }
+        if (gatt == null && gattConnections != null) {
+            _linkPhase.value = LinkPhase.DISCONNECTED
+            scheduleReconnect()
+        }
+        return gatt
     }
 
     private val connectWatchdogRunnable = Runnable {
         log("Oura: connect watchdog fired - GATT connection timed out after ${CONNECT_WATCHDOG_MS / 1000}s")
         // Tear down the stuck connection attempt
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
+        val timedOut = gatt
         gatt = null
+        timedOut?.let {
+            runCatching { it.disconnect() }
+            runCatching { it.close() }
+        }
         _linkPhase.value = LinkPhase.DISCONNECTED
         // Retry via the normal auto-reconnect path (which will try the bonded device again)
         scheduleReconnect()
@@ -1387,6 +1419,7 @@ class OuraLiveSource(
         // any already-posted reconnect from the main-looper handler too, so it isn't retained for the full
         // backoff (mirrors cancelReengage's removeCallbacks).
         intentionalDisconnect = true
+        gattConnections?.cancelQueued(this)
         reconnectAddress = null
         failedReconnectAttempts = 0
         handler.removeCallbacks(reconnectRunnable)
@@ -1424,8 +1457,13 @@ class OuraLiveSource(
         // at all, which is a transport limit rather than a gap in this fix.
         disableLiveHR()
         driver?.stop()
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
+        val ending = gatt
         gatt = null
+        ending?.let {
+            runCatching { it.disconnect() }
+            runCatching { it.close() }
+            gattConnections?.complete(this, it)
+        }
         writeChar = null
         notifyChar = null
         reassembler.reset()
@@ -1549,13 +1587,23 @@ class OuraLiveSource(
     // MARK: - GATT callback
 
     private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = guardedCallback("connection-state") {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (gattConnections != null && Looper.myLooper() != handler.looper) {
+                handler.post { onConnectionStateChange(g, status, newState) }
+                return
+            }
+            if (gattConnections != null && gatt !== g) return
+            handleLinkState(g, status, newState)
+        }
+
+        private fun handleLinkState(g: BluetoothGatt, status: Int, newState: Int) = guardedCallback("connection-state") {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         log("Oura: WARNING connected with non-success status=$status")
                     }
                     cancelConnectWatchdog()   // connection established, stop the watchdog
+                    gattConnections?.complete(this@OuraLiveSource, g)
                     // Surface the stable identity address (the MAC that survives RPA rotation) so the
                     // registry can persist it for future connects. This fixes the stale-RPA root cause.
                     runCatching { onIdentityAddress(g.device.address) }
@@ -1568,6 +1616,7 @@ class OuraLiveSource(
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
                     log("Oura: disconnected (status=$status)")
+                    cancelConnectWatchdog()
                     _linkPhase.value = LinkPhase.DISCONNECTED
                     loggedFirstHr = false   // a reconnect should log its first sample again
                     _batteryPct.value = null
@@ -1603,6 +1652,7 @@ class OuraLiveSource(
                     pendingInstallKey = null
                     flush()
                     if (gatt === g) { runCatching { g.close() }; gatt = null }
+                    gattConnections?.complete(this@OuraLiveSource, g)
                     // Hardening: status 133 is Android's infamous generic GATT_ERROR on connect - almost
                     // always transient. Auto-retry ONCE (immediately, 1s) before falling through to the
                     // general capped-backoff auto-reconnect below.
@@ -1642,6 +1692,7 @@ class OuraLiveSource(
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = guardedCallback("services-discovered") {
+            if (gattConnections != null && gatt !== g) return@guardedCallback
             log("Oura: services discovered (status=$status)")
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 log("Oura: WARNING service discovery failed (status=$status) - giving up on this ring")
@@ -1659,6 +1710,7 @@ class OuraLiveSource(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) = guardedCallback("mtu-changed") {
+            if (gattConnections != null && gatt !== g) return@guardedCallback
             log("Oura: MTU negotiated = $mtu (status=$status)")
             setUpNotifications(g)
         }
@@ -1668,6 +1720,7 @@ class OuraLiveSource(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) = guardedCallback("descriptor-write") {
+            if (gattConnections != null && gatt !== g) return@guardedCallback
             if (descriptor.uuid != CCCD) return@guardedCallback
             // The auth watchdog's off/on toggle (#2304) lands here twice — the disable, then the
             // re-enable — and must NOT replay Ready: the driver is still Authenticating, so the only thing
@@ -1706,14 +1759,14 @@ class OuraLiveSource(
             ch: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            if (ch.uuid == NOTIFY_UUID) handleNotification(value)
+            if ((gattConnections == null || gatt === g) && ch.uuid == NOTIFY_UUID) handleNotification(value)
         }
 
         // Legacy (< API 33) characteristic-changed callback: read the value off the characteristic.
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
-            if (ch.uuid == NOTIFY_UUID) handleNotification(ch.value ?: return)
+            if ((gattConnections == null || gatt === g) && ch.uuid == NOTIFY_UUID) handleNotification(ch.value ?: return)
         }
     }
 

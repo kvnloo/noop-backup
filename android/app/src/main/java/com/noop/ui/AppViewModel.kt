@@ -215,6 +215,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Reconnect the active ring on the user's request from the Live console (#2305). Routed through the
      *  coordinator so it can only ever reach the ring that is the live source. */
     fun reconnectOuraRing() = noopApp.sourceCoordinator.reconnectActiveRing()
+    fun reconnectMuse() = noopApp.sourceCoordinator.reconnectActiveMuse()
+    val focusedWearableLive = noopApp.sourceCoordinator.wearableLive
+    private val _activeIsMuse = MutableStateFlow(false)
+    val activeIsMuse = _activeIsMuse.asStateFlow()
 
     /** WHOOP-style day streak (#569): consecutive local days that carry a Charge score, computed on
      *  device from the merged daily metrics. A day "qualifies" when its [com.noop.data.DailyMetric] has a
@@ -272,6 +276,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // Same read, same row: the name and the "is it a WHOOP" verdict cannot disagree (#2075).
             _activeIsWhoop.value = LiveConsoleReadout.activeIsWhoop(all, active?.id)
             _activeIsOura.value = LiveConsoleReadout.activeIsOura(all, active?.id)   // #2305
+            _activeIsMuse.value = active?.sourceKind == com.noop.data.SourceKind.muse.name
         }
     }
 
@@ -285,6 +290,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val devices = runCatching { noopApp.deviceRegistry.all() }.getOrDefault(emptyList())
         noopApp.deviceRegistry.archive(id)
         if (com.noop.ble.SourceCoordinator.isWhoop(id, devices)) ble.releaseStrap()
+        noopApp.sourceCoordinator.reconcileRegistry()
+        refreshActiveDeviceName()
     }
 
     /** Rename a device (blank clears the nickname → falls back to brand+model). */
@@ -301,8 +308,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  duplicate/stale strap disappears from the list entirely (an archived row could otherwise only be
      *  re-activated or data-wiped, never purged — #1193). Twin of Swift `DeviceRegistry.forget`. */
     suspend fun forgetPairedDevice(id: String) {
-        if (com.noop.testcentre.ImuSessionFileStore(getApplication()).deleteDevice(id))
+        if (com.noop.testcentre.ImuSessionFileStore(getApplication()).deleteDevice(id)) {
             noopApp.deviceRegistry.forget(id)
+            noopApp.sourceCoordinator.reconcileRegistry()
+            refreshActiveDeviceName()
+        }
     }
 
     /**
@@ -1135,6 +1145,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         null
                     }
+                    val wearable = noopApp.sourceCoordinator.focusedWearableLive()
                     WidgetSnapshotStore.push(
                         appContext,
                         WidgetSnapshot(
@@ -1143,22 +1154,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             // (pure, honest-null until last night is scored); Effort = the 0–100 strain. (#516)
                             restPct = anchorRow?.let { RestScorer.restFromDaily(it)?.roundToInt() },
                             effortPct = anchorRow?.strain?.roundToInt(),
-                            heartRate = live.heartRate,
-                            // The ACTIVE device's charge (#2075): a ring reports its own and does not
-                            // funnel into live.batteryPct, so publishing that put the strap's number on
-                            // the widget while a ring was active.
-                            //
-                            // Deliberately `ble.activeDeviceIsWhoop` rather than the [activeIsWhoop] flow
-                            // beside it. TWO producers write this one field, this and the BLE service,
-                            // and they must not disagree or the widget would flicker between a strap's
-                            // charge and a ring's. The flow exists for Compose, which needs something to
-                            // recompose on; the producers share the coordinator's flag.
-                            batteryPct = LiveConsoleReadout.batteryPercent(
-                                activeIsWhoop = ble.activeDeviceIsWhoop,
-                                whoopPct = live.batteryPct,
-                                ringPct = noopApp.sourceCoordinator.ouraBatteryPct.value,
-                            ),
-                            connected = live.connected,
+                            heartRate = if (wearable == null) live.heartRate else wearable.heartRate,
+                            batteryPct = (wearable?.batteryPct ?: live.batteryPct.takeIf {
+                                wearable == null && ble.activeDeviceIsWhoop
+                            })?.roundToInt(),
+                            connected = wearable?.connected ?: live.connected,
                             stressSeries = stressCurve?.points ?: emptyList(),
                             stressDay = stressCurve?.epochDay,
                             updatedAtMs = System.currentTimeMillis(),
@@ -1818,8 +1818,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Calories.estimateBoutCalories(samples, currentProfile(), profileStore.hrMax.toDouble(), restingHR)
                 .first.takeIf { it > 0 }
         else null
+        // Manual-workout capture still reads WHOOP HR, even with the ring/headband in focus.
+        val whoopInBackground = activeIsOura.value || activeIsMuse.value
         val row = WorkoutRow(
-            deviceId = deviceId, startTs = w.startMs / 1000, endTs = endMs / 1000,
+            deviceId = if (whoopInBackground) ble.recordingDeviceId else deviceId,
+            startTs = w.startMs / 1000, endTs = endMs / 1000,
             sport = w.sport.name, source = "manual", durationS = activeDurationMs / 1000.0,
             energyKcal = energyKcal,
             avgHr = avg, maxHr = peak, strain = strain,
@@ -1844,7 +1847,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // at full resolution NOW (the HR export keeps workout-window samples un-decimated), instead
             // of only after the next strap offload sync. IGNORE-on-conflict makes a later sync of the
             // same seconds a no-op.
-            runCatching { if (samples.isNotEmpty()) repository.insertHr(samples) }
+            runCatching {
+                if (samples.isNotEmpty()) {
+                    if (whoopInBackground)
+                        repository.insertHr(samples.map { it.copy(deviceId = row.deviceId) })
+                    else repository.insertHr(samples)
+                }
+            }
             // The Workouts screen collects this list even while the live capture sheet is open. Refresh
             // after the row and HR are persisted so its sessions, stats and first-workout empty state
             // update without leaving and re-entering the screen.

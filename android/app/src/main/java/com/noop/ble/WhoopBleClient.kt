@@ -532,6 +532,7 @@ class WhoopBleClient(
     private val gattOpsFactory: (BluetoothGatt) -> GattOps = ::RealGattOps,
     /** Fire-and-forget notification after a true HISTORY_COMPLETE only. The sink must only enqueue. */
     private val successfulOffloadSink: () -> Unit = {},
+    private val gattConnections: GattConnectQueue? = null,
 ) {
 
     companion object {
@@ -3983,6 +3984,7 @@ class WhoopBleClient(
      */
     @SuppressLint("MissingPermission")
     fun disconnect() {
+        gattConnections?.cancelQueued(this)
         noteLocalTeardown("userDisconnect")   // #1020
         intentionalDisconnect = true
         handler.removeCallbacks(scanTimeoutRunnable)
@@ -4024,6 +4026,7 @@ class WhoopBleClient(
      */
     fun onBluetoothRadioOff() {
         handler.post {
+            gattConnections?.cancelQueued(this)
             if (gatt == null && !_state.value.connected) {
                 log("Bluetooth radio off — already disconnected")
                 return@post
@@ -4165,6 +4168,7 @@ class WhoopBleClient(
      * `BLEManager.forgetDevice` (which iOS already wires from DevicesView's Remove). Runs on the main looper.
      */
     fun releaseStrap() {
+        gattConnections?.cancelQueued(this)
         noteLocalTeardown("releaseStrap")   // #1020
         // #1635: a forgotten strap re-added later deserves a fresh tree dump — its firmware may have
         // changed in between, and that is exactly when a new characteristic would appear.
@@ -4242,15 +4246,11 @@ class WhoopBleClient(
     @Volatile
     private var whoopIsActiveDevice = true
 
-    /**
-     * Whether a WHOOP is the ACTIVE device, for readouts that must describe the right band (#2075).
-     *
-     * Read-only view of the flag [setWhoopIsActiveDevice] maintains from the coordinator's own start/stop
-     * closures, which derive it from `SourceIdentity.isWhoop` on the active row. Exposed so a producer on
-     * a hot path can ask without a registry read: the widget push rides a collector driven by live heart
-     * rate, and reading the DB there to answer a battery label would be absurd.
-     */
-    val activeDeviceIsWhoop: Boolean get() = whoopIsActiveDevice
+    /** Display focus is separate from permission to keep a WHOOP link alongside a ring/headband. */
+    @Volatile private var whoopFocused = true
+    val activeDeviceIsWhoop: Boolean get() = whoopFocused
+    internal val recordingDeviceId: String get() = deviceId
+    fun setWhoopFocused(focused: Boolean) { whoopFocused = focused }
 
     /** The last entry point [whoopConnectAllowed] turned away, so a rotation timer cannot flood the log. */
     private var lastBlockedConnectReason: String? = null
@@ -4296,7 +4296,7 @@ class WhoopBleClient(
             val activeId = runCatching { registry.activeDeviceId() }.getOrNull() ?: return@launch
             val rows = runCatching { registry.all() }.getOrNull() ?: return@launch
             val row = rows.firstOrNull { it.id == activeId }
-            if (row == null || SourceIdentity.isWhoop(row)) setWhoopIsActiveDevice(true)
+            if (row == null || SourceIdentity.isWhoop(row) || SourceCoordinator.isConcurrent(row)) setWhoopIsActiveDevice(true)
         }
     }
 
@@ -7305,6 +7305,26 @@ class WhoopBleClient(
         alreadyAuthorised: Boolean = false,
     ) {
         if (!alreadyAuthorised && !whoopConnectAllowed("connect-to-device")) return
+        val queue = gattConnections
+        if (queue == null) { connectToDeviceNow(device, autoConnect); return }
+        queue.submit(this, passive = autoConnect, timeoutOnlyWithWaiter = true, abort = { link ->
+            if (gatt === link) {
+                log("WHOOP direct connect timed out while another device was waiting")
+                handleDisconnect(BluetoothGatt.GATT_FAILURE)
+            }
+        }) {
+            if (intentionalDisconnect || (!alreadyAuthorised && !whoopConnectAllowed("queued-connect"))) null
+            else try { connectToDeviceNow(device, autoConnect) }
+            catch (e: Exception) {
+                log("WHOOP: connect setup failed (${e.javaClass.simpleName})")
+                handleDisconnect(BluetoothGatt.GATT_FAILURE)
+                null
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectToDeviceNow(device: BluetoothDevice, autoConnect: Boolean): BluetoothGatt? {
         // Reset per-connection state (mirrors the Swift flags cleared on connect/disconnect).
         reset()
         // Remember the device so a later dropout can reconnect straight to it (#61).
@@ -7350,6 +7370,7 @@ class WhoopBleClient(
                 device.connectGatt(context, autoConnect, gattCallback)
         }
         gattOps = gatt?.let { gattOpsFactory(it) }
+        return gatt
     }
 
     // ====================================================================================
@@ -7360,8 +7381,14 @@ class WhoopBleClient(
 
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (gattConnections != null && Looper.myLooper() != handler.looper) {
+                handler.post { onConnectionStateChange(g, status, newState) }
+                return
+            }
+            if (gattConnections != null && gatt !== g) return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
+                    gattConnections?.complete(this@WhoopBleClient, g)
                     // Port of didConnect: mark connected, negotiate a larger ATT MTU, THEN discover.
                     handler.removeCallbacks(scanTimeoutRunnable)
                     // #2406: how long a passive wait had been outstanding, reported BEFORE
@@ -12046,8 +12073,10 @@ class WhoopBleClient(
 
         // close() can itself throw DeadObjectException on a dead binder — teardown must NEVER throw,
         // or the catch in safeGatt re-raises and we're back to the #314 crash. Swallow it.
-        try { gatt?.close() } catch (t: Throwable) { log("gatt.close() threw ${t.javaClass.simpleName} during teardown (ignored)") }
+        val endingGatt = gatt
+        try { endingGatt?.close() } catch (t: Throwable) { log("gatt.close() threw ${t.javaClass.simpleName} during teardown (ignored)") }
         gatt = null
+        endingGatt?.let { gattConnections?.complete(this, it) }
         gattOps = null
         cmdCharacteristic = null
 

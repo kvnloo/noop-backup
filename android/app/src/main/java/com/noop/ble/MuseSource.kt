@@ -51,6 +51,9 @@ class MuseSource(
     /** The shared exportable strap log; every line is prefixed "Muse: ". */
     private val log: (String) -> Unit = {},
     private val onBattery: (Int) -> Unit = {},
+    private val onLink: (Boolean) -> Unit = {},
+    private val onUnsupported: (String) -> Unit = {},
+    private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
 
     private val _discovered = MutableStateFlow<List<HuamiHrSource.DiscoveredDevice>>(emptyList())
@@ -75,7 +78,10 @@ class MuseSource(
     private val scanner: BluetoothLeScanner? get() = adapter?.bluetoothLeScanner
     private val handler = Handler(Looper.getMainLooper())
 
+    @Volatile private var stopped = false
     private var gatt: BluetoothGatt? = null
+    private var retryCount = 0
+    private val reconnect = Runnable { if (!stopped) lastDevice?.let(::connectToDevice) }
     private val seen = ConcurrentHashMap<String, BluetoothDevice>()
     private var pendingConnectAddress: String? = null
     private var lastDevice: BluetoothDevice? = null
@@ -100,6 +106,7 @@ class MuseSource(
     // MARK: - LiveHrSource
 
     override fun scan() {
+        stopped = false
         seen.clear()
         _discovered.value = emptyList()
         _needsPairing.value = null
@@ -120,6 +127,7 @@ class MuseSource(
     }
 
     override fun connect(address: String) {
+        stopped = false
         stopScan()
         _needsPairing.value = null
         val device = seen[address] ?: runCatching { adapter?.getRemoteDevice(address) }.getOrNull()
@@ -128,24 +136,60 @@ class MuseSource(
     }
 
     override fun stop() {
+        stopped = true
+        gattConnections?.cancelQueued(this)
         stopScan()
         pendingConnectAddress = null
         handler.removeCallbacksAndMessages(null)
         gatt?.let { g ->
             runCatching { g.getService(MuseProtocol.SERVICE)?.getCharacteristic(MuseProtocol.CONTROL)?.let { write(g, it, "h") } }
-            runCatching { g.disconnect(); g.close() }
+            runCatching { g.disconnect() }
+            runCatching { g.close() }
+            gattConnections?.complete(this, g)
         }
         gatt = null
+        onLink(false)
         resetStream()
         flush()
     }
 
     private fun connectToDevice(device: BluetoothDevice) {
+        val queue = gattConnections
+        if (queue == null) { connectToDeviceNow(device); return }
+        queue.submit(this, abort = { link ->
+            if (gatt === link) {
+                gatt = null
+                runCatching { link.disconnect() }
+                runCatching { link.close() }
+                onLink(false)
+                log("Muse: connect timed out")
+                scheduleReconnect()
+            }
+        }) { if (stopped) null else connectToDeviceNow(device) }
+    }
+
+    private fun connectToDeviceNow(device: BluetoothDevice): BluetoothGatt? {
         lastDevice = device
+        handler.removeCallbacks(reconnect)
+        _needsPairing.value = null
         log("Muse: connecting to ${device.address}")
         gatt?.let { runCatching { it.disconnect(); it.close() } }
-        gatt = runCatching { device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE) }
-            .getOrElse { log("Muse: connectGatt failed (${it.javaClass.simpleName}: ${it.message})"); null }
+        gatt = runCatching {
+            if (gattConnections != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M_MASK, handler)
+            } else device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }.getOrElse { log("Muse: connectGatt failed (${it.javaClass.simpleName}: ${it.message})"); null }
+        if (gatt == null) scheduleReconnect()
+        return gatt
+    }
+
+    private fun scheduleReconnect() {
+        if (gattConnections == null || stopped || needsPairing.value != null) return
+        handler.removeCallbacks(reconnect)
+        val delayMs = 3_000L shl retryCount.coerceAtMost(4)
+        retryCount = (retryCount + 1).coerceAtMost(4)
+        handler.postDelayed(reconnect, delayMs)
     }
 
     private fun resetStream() {
@@ -179,10 +223,22 @@ class MuseSource(
     // MARK: - GATT
 
     private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = guarded("connection-state") {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (gattConnections != null && Looper.myLooper() != handler.looper) {
+                handler.post { onConnectionStateChange(g, status, newState) }
+                return
+            }
+            if (gattConnections != null && gatt !== g) return
+            handleLinkState(g, status, newState)
+        }
+
+        private fun handleLinkState(g: BluetoothGatt, status: Int, newState: Int) = guarded("connection-state") {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     retried133 = false
+                    retryCount = 0
+                    gattConnections?.complete(this@MuseSource, g)
+                    onLink(true)
                     log("Muse: connected (status=$status) — discovering services")
                     g.discoverServices()
                 }
@@ -192,17 +248,20 @@ class MuseSource(
                     resetStream()
                     flush()
                     if (gatt === g) { runCatching { g.close() }; gatt = null }
+                    gattConnections?.complete(this@MuseSource, g)
+                    onLink(false)
                     val device = lastDevice
-                    if (status == GATT_ERROR_133 && !retried133 && device != null) {
+                    if (status == GATT_ERROR_133 && !retried133 && device != null && needsPairing.value == null) {
                         retried133 = true
                         log("Muse: connect error 133 — retrying once in 1s")
-                        handler.postDelayed({ connectToDevice(device) }, 1000)
-                    }
+                        handler.postDelayed({ if (!stopped) connectToDevice(device) }, 1000)
+                    } else scheduleReconnect()
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = guarded("services-discovered") {
+            if (gattConnections != null && gatt !== g) return@guarded
             val svc = g.getService(MuseProtocol.SERVICE)
             if (status != BluetoothGatt.GATT_SUCCESS || svc == null) {
                 unsupported("This headband doesn't expose the Muse service (status=$status).")
@@ -232,22 +291,24 @@ class MuseSource(
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) = guarded("descriptor") {
+            if (gattConnections != null && gatt !== g) return@guarded
             if (status != BluetoothGatt.GATT_SUCCESS) log("Muse: WARNING subscribe to ${d.characteristic.uuid} failed (status=$status)")
             runNextOp(g)
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) = guarded("write") {
+            if (gattConnections != null && gatt !== g) return@guarded
             if (status != BluetoothGatt.GATT_SUCCESS) log("Muse: WARNING command write failed (status=$status)")
             runNextOp(g)
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) =
-            guarded("notify") { handle(ch.uuid, value) }
+            guarded("notify") { if (gattConnections == null || gatt === g) handle(ch.uuid, value) }
 
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) =
-            guarded("notify") { handle(ch.uuid, ch.value ?: return@guarded) }
+            guarded("notify") { if (gattConnections == null || gatt === g) handle(ch.uuid, ch.value ?: return@guarded) }
     }
 
     /** Queue the start sequence, then check 5 s later that EEG actually flows. If the PPG preset was
@@ -360,6 +421,7 @@ class MuseSource(
     }
 
     private fun unsupported(msg: String) {
+        onUnsupported(msg)
         _needsPairing.value = msg
         log("Muse: $msg")
     }
