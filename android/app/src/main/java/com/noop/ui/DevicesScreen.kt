@@ -121,8 +121,8 @@ fun DevicesScreen(
 ) {
     val scope = rememberCoroutineScope()
     val live by viewModel.live.collectAsStateWithLifecycle()
+    val links by viewModel.deviceLinks.collectAsStateWithLifecycle(initialValue = emptyMap())
     // #2075: a ring reports its OWN charge and does not funnel into live.batteryPct.
-    val ouraBatteryPct by viewModel.ouraBatteryPct.collectAsStateWithLifecycle()
     // #592 extended-battery probe result — non-null (incl. the " waiting" sentinel) shows the result dialog.
     val batteryProbeResult by viewModel.extendedBatteryProbe.collectAsStateWithLifecycle()
     // #690 body-location probe result — same non-null-shows-the-dialog contract.
@@ -170,9 +170,6 @@ fun DevicesScreen(
     // #1300 tier 2: recompute the two-strap comparison when the strap set changes.
     LaunchedEffect(activeDevices) { strapCompare = loadStrapCompare(viewModel.repo, activeDevices) }
     val removedDevices = all.filter { it.status == DeviceStatus.archived.name }
-    val currentActiveName =
-        all.firstOrNull { it.status == DeviceStatus.active.name }?.let { displayName(it) }
-            ?: "Your current strap"
 
     // PERF (#707): lazy scaffold — each device card is virtualized via `items(...)` (each was a direct
     // child of the eager `spacedBy(20.dp)` column, so the LazyColumn's matching spacing is identical) and
@@ -229,14 +226,19 @@ fun DevicesScreen(
         // #1300: a prominent switcher to flip which strap is active — the "switch, don't combine" option
         // for a user with two straps (e.g. a 4.0 + a 5/MG). Shown only with 2+ straps, so it collapses
         // when one is forgotten. Reuses the existing active-strap confirmation (switchTarget).
-        if (activeDevices.size > 1) {
-            item { StrapSwitcher(devices = activeDevices, onSelect = { switchTarget = it }) }
+        val focusable = activeDevices.filter { it.status != DeviceStatus.disabled.name }
+        if (focusable.size > 1) {
+            item { StrapSwitcher(devices = focusable, onSelect = { switchTarget = it }) }
         }
         items(activeDevices) { device ->
+            val link = links[device.id]
+            val ownsWhoop = link?.ownsWhoop == true
+            val disabled = device.status == DeviceStatus.disabled.name
             DeviceCard(
                 device = device,
                 isActive = device.status == DeviceStatus.active.name,
-                isLiveConnected = device.status == DeviceStatus.active.name && live.connected,
+                isLiveConnected = links[device.id]?.connected == true,
+                connectionNote = if (disabled) "Connection disabled" else link?.note,
                 // #221: a WHOOP 5/MG can be BLE-connected yet have its ENCRYPTED bond refused (the WHOOP
                 // app, or a stale pairing, holds the single-app bond) — no HR/biometric data flows even
                 // though the link is up, so "Active · Live" overstates it. pairingHint is raised either by
@@ -245,27 +247,20 @@ fun DevicesScreen(
                 // latch outlives the process and the hint did not, so every launch after the one that gave
                 // up came back green. Neither route false-alarms a working 4.0, which never latches and is
                 // not on this code path at all, nor a fresh 5/MG, which has no latch to read.
-                bondRefused = device.status == DeviceStatus.active.name && live.connected && live.pairingHint != null,
+                bondRefused = ownsWhoop && live.connected && live.pairingHint != null,
                 // The full #78 how-to-fix guidance, surfaced on the card itself when bondRefused so the
                 // fix is self-service instead of buried in the strap log.
-                pairingHint = if (device.status == DeviceStatus.active.name) live.pairingHint else null,
+                pairingHint = if (ownsWhoop) live.pairingHint else null,
                 // Reboot in flight + link currently down → "Reconnecting…" (#166).
-                isReconnecting = device.status == DeviceStatus.active.name && live.rebootInProgress && !live.connected,
+                isReconnecting = ownsWhoop && live.rebootInProgress && !live.connected,
                 // The live battery belongs to whichever device is ACTIVE + connected. A WHOOP, a generic
                 // strap and an FTMS machine all funnel into live.batteryPct, but an Oura ring does NOT: it
                 // reports its own charge, so an active ring row used to draw the strap's stale number under
                 // the ring's name (#2075). Asked PER ROW rather than of the active device, which is the
                 // stronger question and the one this loop can actually answer. null otherwise.
-                liveBatteryPct = if (device.status == DeviceStatus.active.name && live.connected)
-                    LiveConsoleReadout.batteryPercent(
-                        activeIsWhoop = SourceCoordinator.isWhoop(device),
-                        whoopPct = live.batteryPct,
-                        ringPct = ouraBatteryPct,
-                    ) else null,
-                liveBatteryMv = if (device.status == DeviceStatus.active.name && live.connected)
-                    live.batteryMv else null,
-                livePackSocPct = if (device.status == DeviceStatus.active.name && live.connected)
-                    live.packSocPct else null,
+                liveBatteryPct = link?.batteryPct?.toInt(),
+                liveBatteryMv = if (ownsWhoop && live.connected) live.batteryMv else null,
+                livePackSocPct = if (ownsWhoop && live.connected) live.packSocPct else null,
                 // Firmware version for the ACTIVE strap. It's a STABLE property (NOOP can't change a strap's
                 // firmware), so prefer the live handshake value but fall back to the last-known persisted
                 // firmware (NoopPrefs, written on connect) when the live value is momentarily null — mid-
@@ -279,7 +274,7 @@ fun DevicesScreen(
                 // firmware. The legacy key is still honoured when exactly one device is paired - then it
                 // cannot belong to anything else - so a single-strap install does not regress to 'unknown'.
                 liveFirmware = com.noop.ble.resolveFirmware(
-                    live = if (device.status == DeviceStatus.active.name) live.strapFirmware else null,
+                    live = if (ownsWhoop) live.strapFirmware else null,
                     perDevice = if (device.brand.equals("WHOOP", ignoreCase = true))
                         NoopPrefs.firmwareFor(context, device.peripheralId) else null,
                     legacyGlobal = if (device.status == DeviceStatus.active.name &&
@@ -287,54 +282,63 @@ fun DevicesScreen(
                     pairedCount = all.size,
                 ),
                 // Historical record layout from the current backfill, distinct from strap firmware.
-                liveHistoryLayout = if (device.status == DeviceStatus.active.name && live.connected)
+                liveHistoryLayout = if (ownsWhoop && live.connected)
                     live.historyLayoutVersion else null,
                 onMakeActive = { switchTarget = device },
                 onRename = { renameTarget = device },
                 onRemove = { removeTarget = device },
+                onToggleConnection = if (SourceCoordinator.isLive(device)) {
+                    { scope.launch { viewModel.setDeviceConnectionEnabled(device.id, disabled); reload() } }
+                } else null,
                 // Manual connect and disconnect for the WHOOP. A short toast confirms the tap, since the link
                 // state only changes a few seconds later.
-                onConnect = if (device.brand.equals("WHOOP", ignoreCase = true)) {
-                    { Toast.makeText(context, "Reconnecting…", Toast.LENGTH_SHORT).show(); viewModel.connect() }
+                onConnect = if (ownsWhoop && !disabled) {
+                    {
+                        Toast.makeText(context, "Reconnecting…", Toast.LENGTH_SHORT).show()
+                        val model = if (device.model == "WHOOP") null else
+                            com.noop.protocol.DeviceFamily.forRegistryDevice(device.model, device.brand)
+                                ?.let { com.noop.ble.establishedWhoopModel(true, it) }
+                        viewModel.connect(registeredModel = model)
+                    }
                 } else null,
-                onDisconnect = if (device.brand.equals("WHOOP", ignoreCase = true)) {
+                onDisconnect = if (ownsWhoop && !disabled) {
                     { Toast.makeText(context, "Disconnecting", Toast.LENGTH_SHORT).show(); viewModel.disconnect() }
                 } else null,
                 // Restart is offered only for a live-connected WHOOP that is NOT a 4.0: the strap-log
                 // analysis on #275 showed no safe frame reboots a 4.0 (empty bodies are ignored; any
                 // non-empty body just wedges the BLE link for ~7s, sensor stays on), so a 4.0 Restart
                 // button could never work. 5.0/MG reboot on the production frame. null otherwise.
-                onReboot = if (device.status == DeviceStatus.active.name && live.connected &&
+                onReboot = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) && live.whoop5Detected
                 ) { { rebootTarget = device } } else null,
                 // 4.0 reboot probe: only offered when Test Centre → Connection is on AND the live strap is
                 // a WHOOP 4.0 (a 5.0 already reboots on the production frame). null otherwise.
-                onRebootProbe = if (device.status == DeviceStatus.active.name && live.connected &&
+                onRebootProbe = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) && !live.whoop5Detected &&
                     TestCentre.from(context).active(TestDomain.CONNECTION)
                 ) { { probeTarget = device } } else null,
                 // #592 extended-battery opcode probe: read-only, BOTH families (the 4.0 is the
                 // discriminating device, but a 5/MG capture is useful too). Same Test Centre →
                 // Connection gate as the reboot probe.
-                onBatteryProbe = if (device.status == DeviceStatus.active.name && live.connected &&
+                onBatteryProbe = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) &&
                     TestCentre.from(context).active(TestDomain.CONNECTION)
                 ) { { batteryProbeTarget = device } } else null,
                 // #690 body-location opcode probe: read-only, both families. Same Test Centre gate.
-                onBodyLocationProbe = if (device.status == DeviceStatus.active.name && live.connected &&
+                onBodyLocationProbe = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) &&
                     TestCentre.from(context).active(TestDomain.CONNECTION)
                 ) { { bodyLocationProbeTarget = device } } else null,
                 // cmd-151 battery-pack probe: read-only, same Test Centre gate. Offered on both families
                 // even though only a 5/MG is expected to answer — a 4.0's SILENCE is itself the evidence
                 // that the pack command is 5/MG-only, and costs nothing to collect.
-                onPackInfoProbe = if (device.status == DeviceStatus.active.name && live.connected &&
+                onPackInfoProbe = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) &&
                     TestCentre.from(context).active(TestDomain.CONNECTION)
                 ) { { batteryPackProbeTarget = device } } else null,
                 // #761 feature-flag ENUMERATION probe: read-only (names only, nothing written), both
                 // families. Same Test Centre gate.
-                onFeatureFlagProbe = if (device.status == DeviceStatus.active.name && live.connected &&
+                onFeatureFlagProbe = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) &&
                     TestCentre.from(context).active(TestDomain.CONNECTION)
                 ) { { featureFlagProbeTarget = device } } else null,
@@ -342,12 +346,12 @@ fun DevicesScreen(
                 // not a Test Centre probe but an ordinary escape hatch, because until now a long drain
                 // could only be ended by the timeout or walking out of range. Nothing is lost: unacked
                 // records stay on the strap.
-                onAbortSync = if (device.status == DeviceStatus.active.name && live.connected &&
+                onAbortSync = if (ownsWhoop && live.connected &&
                     WhoopBleClient.canAbortSync(live.backfilling) && SourceCoordinator.isWhoop(device)
                 ) { { viewModel.abortBackfill() } } else null,
                 // #103 device-config READ probe: read-only (asks for VALUES, writes none), both
                 // families. Same Test Centre gate.
-                onDeviceConfigProbe = if (device.status == DeviceStatus.active.name && live.connected &&
+                onDeviceConfigProbe = if (ownsWhoop && live.connected &&
                     SourceCoordinator.isWhoop(device) &&
                     TestCentre.from(context).active(TestDomain.CONNECTION)
                 ) { { deviceConfigProbeTarget = device } } else null,
@@ -396,8 +400,7 @@ fun DevicesScreen(
     switchTarget?.let { device ->
         ConfirmDialog(
             title = uiString(R.string.l10n_devices_screen_make_this_your_active_strap_fea6bebd),
-            message = "Make ${displayName(device)} your active strap? From now on it provides your live data. " +
-                "$currentActiveName's history stays exactly as it is. Only new days come from ${displayName(device)}.",
+            message = "Show ${displayName(device)} on Live? Other enabled devices stay connected. This does not change scoring.",
             confirmLabel = "Make active",
             onConfirm = {
                 scope.launch { viewModel.setActiveDevice(device.id); reload() }
@@ -434,7 +437,7 @@ fun DevicesScreen(
                     devices = viewModel.pairedDevices()
                     // If the removed device was active and other paired devices remain, prompt to pick a
                     // new active one (the registry's reload demotes the active row to paired).
-                    if (wasActive && devices.orEmpty().any { it.status != DeviceStatus.archived.name }) {
+                    if (wasActive && devices.orEmpty().any { SourceCoordinator.enabled(it) }) {
                         pickNewActive = true
                     }
                 }
@@ -723,6 +726,7 @@ private fun DeviceCard(
     device: PairedDeviceRow,
     isActive: Boolean,
     isLiveConnected: Boolean,
+    connectionNote: String? = null,
     /** #221: the active+connected strap is BLE-linked but its encrypted bond was refused (#78 state) — no
      *  HR/biometric data flows despite the link being up. Drives the "Connected · not paired" pill (which
      *  takes priority over "Active · Live") and the honest subtitle. False for every non-WHOOP source and
@@ -751,6 +755,7 @@ private fun DeviceCard(
     onMakeActive: () -> Unit,
     onRename: () -> Unit,
     onRemove: (() -> Unit)?,
+    onToggleConnection: (() -> Unit)? = null,
     onReAdd: (() -> Unit)? = null,
     onDeleteData: (() -> Unit)? = null,
     /** Hard-delete: purge the registry entry itself (and its data), so a duplicate/stale strap can be
@@ -829,6 +834,7 @@ private fun DeviceCard(
             // reset again or re-claimed in the Oura app, NOOP no longer owns it) without faking a live
             // reading. Suppressed for the active+connected ring and for removed rings. Mirrors the macOS
             // ouraLocalStateNote.
+            connectionNote?.let { Text(it, style = NoopType.caption, color = Palette.textSecondary) }
             if (device.sourceKind == SourceKind.oura.name && !isLiveConnected &&
                 device.status == DeviceStatus.paired.name
             ) {
@@ -890,6 +896,7 @@ private fun DeviceCard(
                     onMakeActive = onMakeActive,
                     onRename = onRename,
                     onRemove = onRemove,
+                    onToggleConnection = onToggleConnection,
                     onReAdd = onReAdd,
                     onDeleteData = onDeleteData,
                     onForget = onForget,
@@ -975,13 +982,14 @@ internal fun devicePillState(
     isLiveConnected: Boolean,
 ): DevicePillState = when {
     isArchived -> DevicePillState("Removed", StrandTone.Neutral, showsDot = false)
-    !isActive -> DevicePillState("Paired", StrandTone.Neutral)
     // Reboot window (#166): the user's Restart dropped the link and NOOP is auto-reconnecting. Show it
     // as intentional rather than a silent drop to "Active"; clears to "Active · Live" once the link is back.
     isReconnecting -> DevicePillState("Reconnecting…", StrandTone.Warning, pulsing = true)
     // #221: BLE-connected but the encrypted bond was refused — no data flows, so this must not read
     // as "Active · Live".
     bondRefused -> DevicePillState("Connected · not paired", StrandTone.Warning)
+    !isActive && isLiveConnected -> DevicePillState("Paired · Live", StrandTone.Positive)
+    !isActive -> DevicePillState("Paired", StrandTone.Neutral)
     isLiveConnected -> DevicePillState("Active · Live", StrandTone.Positive, pulsing = true)
     else -> DevicePillState("Active", StrandTone.Positive)
 }
@@ -1015,6 +1023,7 @@ private fun DeviceActionsMenu(
     onMakeActive: () -> Unit,
     onRename: () -> Unit,
     onRemove: (() -> Unit)?,
+    onToggleConnection: (() -> Unit)? = null,
     onReAdd: (() -> Unit)?,
     onDeleteData: (() -> Unit)?,
     onForget: (() -> Unit)? = null,
@@ -1073,10 +1082,14 @@ private fun DeviceActionsMenu(
                     }
                     HorizontalDivider(color = Palette.hairline)
                 }
-                if (!isActive) {
+                if (!isActive && device.status != DeviceStatus.disabled.name) {
                     MenuItem(uiString(R.string.l10n_devices_screen_make_active_75690bb8), Icons.Filled.Bolt) { onOpenChange(false); onMakeActive() }
                 }
                 MenuItem(uiString(R.string.l10n_devices_screen_rename_d3f4cb89), Icons.Filled.Edit) { onOpenChange(false); onRename() }
+                if (onToggleConnection != null) {
+                    val label = if (device.status == DeviceStatus.disabled.name) "Enable connection" else "Disable connection"
+                    MenuItem(label, Icons.Filled.Bolt) { onOpenChange(false); onToggleConnection() }
+                }
                 // Restart the strap — only for the live-connected WHOOP (the reboot travels over the active
                 // BLE link). Confirmation-gated by the parent. (#166)
                 if (isLiveConnected && SourceCoordinator.isWhoop(device) && onReboot != null) {

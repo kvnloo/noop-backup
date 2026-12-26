@@ -34,6 +34,7 @@ import kotlinx.coroutines.Job
 import com.noop.ble.HrBroadcaster
 import com.noop.ble.LiveState
 import com.noop.ble.PuffinExperiment
+import com.noop.ble.SourceCoordinator
 import com.noop.ble.WhoopConnectionService
 import com.noop.ble.WhoopModel
 import androidx.health.connect.client.HealthConnectClient
@@ -216,7 +217,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  coordinator so it can only ever reach the ring that is the live source. */
     fun reconnectOuraRing() = noopApp.sourceCoordinator.reconnectActiveRing()
     fun reconnectMuse() = noopApp.sourceCoordinator.reconnectActiveMuse()
-    val focusedWearableLive = noopApp.sourceCoordinator.wearableLive
+    val focusedLive = noopApp.sourceCoordinator.focusedLive
+    val deviceLinks = noopApp.sourceCoordinator.deviceLinks
     private val _activeIsMuse = MutableStateFlow(false)
     val activeIsMuse = _activeIsMuse.asStateFlow()
 
@@ -287,9 +289,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  this in forgetDevice; this brings Android to parity. A non-WHOOP source (FTMS/HR strap) is owned by
      *  the SourceCoordinator, not the WHOOP client, so it isn't touched here. */
     suspend fun archivePairedDevice(id: String) {
-        val devices = runCatching { noopApp.deviceRegistry.all() }.getOrDefault(emptyList())
         noopApp.deviceRegistry.archive(id)
-        if (com.noop.ble.SourceCoordinator.isWhoop(id, devices)) ble.releaseStrap()
+        noopApp.sourceCoordinator.reconcileRegistry()
+        refreshActiveDeviceName()
+    }
+
+    suspend fun setDeviceConnectionEnabled(id: String, enabled: Boolean) {
+        noopApp.deviceRegistry.setConnectionEnabled(id, enabled)
         noopApp.sourceCoordinator.reconcileRegistry()
         refreshActiveDeviceName()
     }
@@ -309,8 +315,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  re-activated or data-wiped, never purged — #1193). Twin of Swift `DeviceRegistry.forget`. */
     suspend fun forgetPairedDevice(id: String) {
         if (com.noop.testcentre.ImuSessionFileStore(getApplication()).deleteDevice(id)) {
-            noopApp.deviceRegistry.forget(id)
+            noopApp.deviceRegistry.archive(id)
             noopApp.sourceCoordinator.reconcileRegistry()
+            noopApp.deviceRegistry.forget(id)
             refreshActiveDeviceName()
         }
     }
@@ -461,7 +468,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     suspend fun registerDevice(device: com.noop.data.PairedDeviceRow, makeActive: Boolean) {
         addPairedDevice(device)
-        if (makeActive) setActiveDevice(device.id)
+        if (device.sourceKind == com.noop.data.SourceKind.oura.name)
+            noopApp.sourceCoordinator.refreshPairing(device.id)
+        if (makeActive) setActiveDevice(device.id) else noopApp.sourceCoordinator.reconcileRegistry()
     }
 
     /**
@@ -592,6 +601,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val hrWindow = ArrayDeque<Int>()
     private val hrWindowSize = 5
+    private var hrWindowDeviceId: String? = null
     private val _bpm = MutableStateFlow<Int?>(null)
     /** Spike-filtered, smoothed heart rate for the hero number. Null until data arrives. */
     val bpm: StateFlow<Int?> = _bpm.asStateFlow()
@@ -948,7 +958,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             var lastBonded = false
             ble.state.collect { state ->
-                state.heartRate?.let { ingestHr(it) }
+                state.heartRate?.let { ingestHr(ble.recordingDeviceId, it) }
                 // #39 parity with iOS: clear the smoothed median on a true disconnect (no HR AND no R-R) so the
                 // Health hero falls to "—" rather than freezing on the last value; a transient gap with R-R
                 // still flowing keeps the median (matches AppModel.ingestHR's disconnect guard).
@@ -972,6 +982,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 lastBonded = state.bonded
             }
+        }
+        viewModelScope.launch {
+            noopApp.sourceCoordinator.hrSamples.collect { (sourceId, hr) -> captureWorkoutSample(sourceId, hr) }
         }
         // Multi-WHOOP identity adoption: feed the connected strap's BLE address into the coordinator so the
         // active WHOOP row adopts it on first connect (and a different-but-registered strap is logged, not
@@ -997,12 +1010,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ble.onSerial = { serial ->
             viewModelScope.launch {
                 val serialId = com.noop.data.WhoopSerialIdentity.adoptedId(serial)
-                val currentId = deviceRegistry.activeDeviceId()
+                val currentId = ble.recordingDeviceId
+                val wasFocused = deviceRegistry.activeDeviceId() == currentId
                 // Idempotent: once adopted the id already equals the serial id, so a reconnect costs one
                 // string compare and no database work. A serial WhoopSerialIdentity refuses (blank,
                 // truncated, non-serial prose) leaves the strap on its existing id — adopting onto a junk id
                 // would migrate every device-scoped row onto a garbage key, worse than not adopting at all.
-                if (serialId != null && currentId != null && currentId != serialId &&
+                if (serialId != null && currentId != serialId &&
                     com.noop.data.WhoopSerialIdentity.mayAdopt(currentId) &&
                     deviceRegistry.adoptSerialIdentity(currentId, serialId)
                 ) {
@@ -1012,14 +1026,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             com.noop.data.WhoopSerialIdentity.logSafe(serial) +
                             ") - history re-pointed off the transient pairing id (#1303)",
                     )
-                    deviceRegistry.setActive(serialId)
+                    if (wasFocused) deviceRegistry.setActive(serialId)
                     // The process-wide handle too, not just the registry and the coordinator. It is read
                     // by the diagnostics export and threaded into the BLE client and the source
                     // coordinator at startup; leaving it behind meant the engine kept deriving days under
                     // the PRE-adoption id until the next cold start, splitting the computed history across
                     // both ids (field-confirmed on a 5/MG before this line existed).
-                    noopApp.onActiveDeviceAdopted(serialId)
-                    noopApp.sourceCoordinator.onActiveDeviceChanged(serialId)
+                    ble.setActiveDeviceId(serialId)
+                    if (wasFocused) noopApp.onActiveDeviceAdopted(serialId)
+                    noopApp.sourceCoordinator.reconcileRegistry()
                 }
             }
         }
@@ -1126,7 +1141,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // the background service off (the service is the widget's heartbeat otherwise).
                 // Throttled + no-op without a placed widget; never let a Glance hiccup kill the collector.
                 runCatching {
-                    val live = ble.state.value
+                    val widgetId = noopApp.widgetHrOwner()
+                    val widgetLive = noopApp.sourceCoordinator.liveForDevice(widgetId)
                     // #911: resolve the widget anchor through the SHARED `widgetAnchorRow`, the SAME
                     // selector the background-service producer (WhoopConnectionService) uses, so the two
                     // producers can never drift. It anchors on today's logical-day row (rolls at 04:00,
@@ -1141,11 +1157,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // Null also leaves whatever curve is already stored alone, so a newly placed widget
                     // fills on the next pass without disturbing the other widget snapshots.
                     val stressCurve = if (WidgetSnapshotStore.hasStressWidget(appContext)) {
-                        com.noop.widget.StressWidgetProducer.todayCurve(repo, activeStrapId)
+                        com.noop.widget.StressWidgetProducer.todayCurve(repo, widgetId, singleDevice = true)
                     } else {
                         null
                     }
-                    val wearable = noopApp.sourceCoordinator.focusedWearableLive()
                     WidgetSnapshotStore.push(
                         appContext,
                         WidgetSnapshot(
@@ -1154,11 +1169,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             // (pure, honest-null until last night is scored); Effort = the 0–100 strain. (#516)
                             restPct = anchorRow?.let { RestScorer.restFromDaily(it)?.roundToInt() },
                             effortPct = anchorRow?.strain?.roundToInt(),
-                            heartRate = if (wearable == null) live.heartRate else wearable.heartRate,
-                            batteryPct = (wearable?.batteryPct ?: live.batteryPct.takeIf {
-                                wearable == null && ble.activeDeviceIsWhoop
-                            })?.roundToInt(),
-                            connected = wearable?.connected ?: live.connected,
+                            heartRate = widgetLive.heartRate,
+                            batteryPct = widgetLive.batteryPct?.roundToInt(),
+                            connected = widgetLive.connected,
                             stressSeries = stressCurve?.points ?: emptyList(),
                             stressDay = stressCurve?.epochDay,
                             updatedAtMs = System.currentTimeMillis(),
@@ -1535,13 +1548,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // MARK: - HR smoothing (median filter)
 
-    private fun ingestHr(raw: Int) {
+    private fun ingestHr(deviceId: String, raw: Int) {
         if (raw <= 0) return
+        if (hrWindowDeviceId != deviceId) resetSmoothing()
+        hrWindowDeviceId = deviceId
         hrWindow.addLast(raw)
         while (hrWindow.size > hrWindowSize) hrWindow.removeFirst()
         val sorted = hrWindow.sorted()
         _bpm.value = sorted[sorted.size / 2]
-        captureWorkoutSample(_bpm.value!!)
+        captureWorkoutSample(deviceId, _bpm.value!!)
     }
 
     // MARK: - Manual workout tracking
@@ -1558,6 +1573,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val startMs: Long,
         val sport: Sport,
         val gpsEnabled: Boolean,
+        val sourceId: String,
         val samples: List<HrSample> = emptyList(),
         val track: List<RouteMath.LatLng> = emptyList(),
         val distanceM: Double = 0.0,
@@ -1621,7 +1637,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (_activeWorkout.value != null) return
         _lastWorkout.value = null
         val startMs = System.currentTimeMillis()
-        _activeWorkout.value = ActiveWorkout(startMs = startMs, sport = sport, gpsEnabled = gpsEnabled)
+        val sourceId = noopApp.sourceCoordinator.workoutDeviceId()
+        _activeWorkout.value = ActiveWorkout(startMs = startMs, sport = sport, gpsEnabled = gpsEnabled, sourceId = sourceId)
         buzz(1, HapticPrefs.WORKOUT)
         // Workouts & GPS test mode (Test Centre): one session-start line tagged .workouts. Zero-cost when off.
         emitWorkoutsTrace {
@@ -1633,7 +1650,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // Hand the route to the process-level session and make sure the foreground service is up to
             // collect it — even if the user hasn't opted into background connection, the route must keep
             // tracking with the screen off (#215). Then mirror the shared route back into the UI state.
-            GpsSession.start(startMs, sport.name)
+            GpsSession.start(startMs, sport.name, sourceId)
             WhoopConnectionService.start(appContext)
             observeGpsSession()
         } else {
@@ -1653,7 +1670,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ActiveWorkoutPersistence.Snapshot(
                     startMs = w.startMs,
                     sportName = w.sport.name,
-                    deviceId = deviceId,
+                    deviceId = w.sourceId,
                     samples = w.samples,
                     avgHr = w.avgHr,
                     peakHr = w.peakHr,
@@ -1688,7 +1705,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!s.active || _activeWorkout.value != null) return
         val sport = WorkoutSport.all.firstOrNull { it.name == s.sportName } ?: WorkoutSport.default
         _activeWorkout.value = ActiveWorkout(
-            startMs = s.startMs, sport = sport, gpsEnabled = true,
+            startMs = s.startMs, sport = sport, gpsEnabled = true, sourceId = s.sourceId,
             track = s.track, distanceM = s.distanceM, paceSecPerKm = s.paceSecPerKm,
             pausedAtMs = s.pausedAtMs, pausedDurationMs = s.pausedDurationMs,
         )
@@ -1708,7 +1725,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val snap = activeWorkoutStore.load() ?: return
         val sport = WorkoutSport.all.firstOrNull { it.name == snap.sportName } ?: WorkoutSport.default
         _activeWorkout.value = ActiveWorkout(
-            startMs = snap.startMs, sport = sport, gpsEnabled = false,
+            startMs = snap.startMs, sport = sport, gpsEnabled = false, sourceId = snap.deviceId,
             samples = snap.samples, avgHr = snap.avgHr, peakHr = snap.peakHr, liveStrain = snap.liveStrain,
             pausedAtMs = snap.pausedAtMs, pausedDurationMs = snap.pausedDurationMs,
         )
@@ -1818,10 +1835,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             Calories.estimateBoutCalories(samples, currentProfile(), profileStore.hrMax.toDouble(), restingHR)
                 .first.takeIf { it > 0 }
         else null
-        // Manual-workout capture still reads WHOOP HR, even with the ring/headband in focus.
-        val whoopInBackground = activeIsOura.value || activeIsMuse.value
         val row = WorkoutRow(
-            deviceId = if (whoopInBackground) ble.recordingDeviceId else deviceId,
+            deviceId = w.sourceId,
             startTs = w.startMs / 1000, endTs = endMs / 1000,
             sport = w.sport.name, source = "manual", durationS = activeDurationMs / 1000.0,
             energyKcal = energyKcal,
@@ -1848,11 +1863,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // of only after the next strap offload sync. IGNORE-on-conflict makes a later sync of the
             // same seconds a no-op.
             runCatching {
-                if (samples.isNotEmpty()) {
-                    if (whoopInBackground)
-                        repository.insertHr(samples.map { it.copy(deviceId = row.deviceId) })
-                    else repository.insertHr(samples)
-                }
+                if (samples.isNotEmpty()) repository.insertHr(samples)
             }
             // The Workouts screen collects this list even while the live capture sheet is open. Refresh
             // after the row and HR are persisted so its sessions, stats and first-workout empty state
@@ -1869,7 +1880,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Append the current smoothed bpm to the active workout and recompute its running strain. Called
      *  from ingestHr on every fresh sample; a no-op when no workout is running. */
-    private fun captureWorkoutSample(bpm: Int) {
+    private fun captureWorkoutSample(sourceId: String, bpm: Int) {
         // `_activeWorkout` (declared further down) can still be null HERE: the HR collector in the first
         // init block can fire ingestHr -> captureWorkoutSample INLINE during construction (a StateFlow
         // replays its current value to a new collector), before this field's initializer has run — the
@@ -1877,7 +1888,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // never null. (Fixes the NPE in @maddognik's ADB: captureWorkoutSample -> getValue on null.)
         @Suppress("UNNECESSARY_SAFE_CALL")
         val w = _activeWorkout?.value ?: return
-        if (w.pausedAtMs != null) return
+        if (w.pausedAtMs != null || !WorkoutHrSource.accepts(w.sourceId, sourceId)) return
         // One sample a second. This runs on every LiveState emission that carries a heart rate — any field
         // changing, not only the rate — so a second often arrives more than once with one `ts`, and Effort
         // credits a zero gap with a full second (`StrainScorer.sampleDurationsMinutes`): each repeat counted
@@ -1889,7 +1900,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (bpm > w.peakHr) _activeWorkout.value = w.copy(peakHr = bpm)
             return
         }
-        val s = w.samples + HrSample(deviceId = deviceId, ts = ts, bpm = bpm)
+        val s = w.samples + HrSample(deviceId = w.sourceId, ts = ts, bpm = bpm)
         val strain = StrainScorer.strain(
             s, maxHR = profileStore.hrMax.toDouble(),
             method = NoopPrefs.effortMethod(appContext), sex = profileStore.sex) ?: 0.0
@@ -2079,12 +2090,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }.onFailure { if (it is kotlin.coroutines.cancellation.CancellationException) throw it }
         IntelligenceEngine.stepsHasMotionSink = null
     }
+    internal val workoutFallbackDeviceId: String get() = ble.recordingDeviceId
+    internal fun workoutRecordingDeviceId(): String = noopApp.sourceCoordinator.workoutDeviceId()
+    internal suspend fun hrOwnerForWindow(day: String, from: Long, to: Long): String =
+        noopApp.hrOwnerForWindow(day, from, to)
+
+    internal suspend fun recordedWorkouts(from: Long, to: Long): List<WorkoutRow> {
+        val ids = noopApp.deviceRegistry.all().filter { SourceCoordinator.isLive(it) }.map { it.id }
+        return (ids + WhoopBleClient.DEFAULT_DEVICE_ID + workoutFallbackDeviceId).distinct()
+            .flatMap { repository.workouts(it, from, to) }
+    }
+
     fun loadWorkouts() {
         viewModelScope.launch {
             val now = System.currentTimeMillis() / 1000
             // #28: read across the strap-id + "my-whoop" union (like HR/sleep), so a re-added/newly-paired
             // strap whose workouts live under "my-whoop" isn't shown an empty Workouts screen.
-            val whoop = repository.workoutsUnion(deviceId, 0L, now)
+            val whoop = recordedWorkouts(0L, now)
             val apple = repository.workouts("apple-health", 0L, now) +
                 repository.workouts("health-connect", 0L, now)
             val detected = repository.detectedWorkoutsUnion(deviceId, 0L, now)
@@ -2113,7 +2135,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // this is the line that has to pass the same id for that to hold.
             val filled = repository.fillWorkoutHrFromStrap(
                 (whoop + apple + detected + activityFiles),
-                strapDeviceId = deviceId,
+                strapDeviceId = workoutFallbackDeviceId,
                 strainMaxHR = profileStore.hrMax.toDouble(),
                 strainSex = profileStore.sex,
                 effortMethod = NoopPrefs.effortMethod(appContext),
@@ -2200,7 +2222,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // has no strap of its own and the worn strap may bank under either after a re-add. Previously
         // this read the single active id, so both cases could chart the wrong data — and disagree with
         // the Avg HR on the same card. Defaults keep any caller without a row on today's behaviour.
-        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, deviceId)
+        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, ble.recordingDeviceId)
         return runCatching { repository.hrBucketsFor(ids, from, to, bucket) }.getOrDefault(emptyList())
     }
 
@@ -2218,7 +2240,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (to <= from) return null
         // #856: the same resolved ids the chart and Avg HR use. Binning a different strap's samples
         // than the curve plots would put three different answers on one card.
-        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, deviceId)
+        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, ble.recordingDeviceId)
         val samples = runCatching { repository.hrSamplesFor(ids, from, to) }.getOrDefault(emptyList())
         if (samples.isEmpty()) return null
         val zoneSet = profileStore.hrZoneSet
@@ -2242,7 +2264,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // #856: the same resolved ids as the chart, zones and Avg HR — the fourth surface on this card.
         // The recovery window extends PAST the bout, but the strap that recorded it is still the one on
         // the wrist a few minutes later, so a detected bout reads its own strap here too.
-        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, deviceId)
+        val ids = WhoopRepository.workoutHrDeviceIds(source, rowDeviceId, ble.recordingDeviceId)
         val samples = runCatching {
             repository.hrSamplesFor(ids, readFrom, readTo, limit = 2_000)
         }.getOrDefault(emptyList())
@@ -2358,13 +2380,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      * Fixes #46 (HR jumped to a stale ~100 on reopen, then settled as fresh low samples refilled).
      */
     private fun resetSmoothing() {
+        hrWindowDeviceId = null
         hrWindow.clear()
         _bpm.value = null
     }
 
     // MARK: - Strap controls (thin pass-throughs to the BLE client)
 
-    fun connect(promoteService: Boolean = true) {
+    fun connect(promoteService: Boolean = true, registeredModel: WhoopModel? = null) {
+        if (promoteService && !noopApp.sourceCoordinator.hasWhoopOwner()) return
         // An explicit user-driven Connect must start the reconnect schedule fresh — never inherit a
         // backoff delay accumulated by a prior involuntary-reconnect loop (#48, iOS connect() parity).
         ble.resetReconnectBackoff()
@@ -2372,7 +2396,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // so a hint from a previous attempt doesn't carry into the retry the user just kicked off. (Auto
         // reconnects deliberately don't, so the streak can accumulate to the threshold across drops.)
         ble.clearPairingHintForUserConnect()
-        ble.connect(_selectedModel.value)
+        val saved = NoopPrefs.lastDevice(appContext)
+        val model = registeredModel ?: saved?.second?.takeIf { saved.first.equals(ble.preferredAddress, true) }
+            ?: _selectedModel.value
+        ble.connect(model)
         // Keep the link alive when the app is closed, unless the user has opted out. Started from the
         // foreground (this is a user tap), so Android 12+'s background-start rule is satisfied.
         // Onboarding auto-connects before the user has finished setup and passes promoteService=false
@@ -3174,13 +3201,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      *  confirming buzz — the same logging-only path the Sleep screen's mark card uses (#461). A double-tap
      *  can't pick bedtime vs wake, so it defaults to bedtime ([SleepMark.nowDefault]). */
     private fun markSleep() {
-        val mark = SleepMark.nowDefault()
-        ble.externalLog(mark.logLine())
+        recordSleepMark(SleepMark.nowDefault(), ble.recordingDeviceId)
         ble.buzz(1)
+    }
+
+    internal fun recordSleepMark(mark: SleepMark, sourceId: String = workoutRecordingDeviceId()) {
+        ble.externalLog(mark.logLine())
         viewModelScope.launch {
-            // Use the SAME "my-whoop" series source the Sleep screen's mark card writes (SleepScreen.kt)
-            // and reads back from, so a double-tap mark lands in the same place a tapped one does.
-            runCatching { repository.upsertMetricSeries(listOf(mark.metricPoint("my-whoop"))) }
+            runCatching { repository.upsertMetricSeries(listOf(mark.metricPoint(sourceId))) }
         }
     }
 

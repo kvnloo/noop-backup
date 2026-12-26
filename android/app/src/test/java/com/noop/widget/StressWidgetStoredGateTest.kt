@@ -121,6 +121,23 @@ class StressWidgetStoredGateTest {
         assertNotEquals(before, after)
     }
 
+    @Test fun widgetWitnessOnlyReadsItsSelectedOwnerAndKeysOnTheId() = runBlocking {
+        val seen = mutableListOf<String>()
+        suspend fun at(owner: String, otherCount: Int): String = StressWidgetRefresh.storedFingerprint(
+            repo(
+                registered = listOf("polar-a", "polar-b"),
+                counts = mapOf("polar-a" to 3, "polar-b" to otherCount),
+                maxTs = mapOf("polar-a" to 300L, "polar-b" to 300L),
+                seen = seen,
+            ),
+            deviceId = owner, nowMs = nowMs, zone = utc, singleDevice = true,
+        )
+        val original = at("polar-a", 3)
+        assertEquals(listOf("count:polar-a", "maxTs:polar-a"), seen)
+        assertEquals(original, at("polar-a", 17))
+        assertNotEquals(original, at("polar-b", 3))
+    }
+
     // A witness that happened to match across midnight would otherwise hold yesterday's line as today's.
     @Test fun theLocalDayIsPartOfTheStoredIdentity() {
         fun at(ms: Long) = runBlocking {
@@ -143,7 +160,7 @@ class StressWidgetStoredGateTest {
      * a Context and a NoopApplication, the screen's is inside a Compose LaunchedEffect. Both compile
      * perfectly well with the narrow witness, which is how they came to disagree with the read.
      */
-    @Test fun everyStressGateUsesTheUnionWitness() {
+    @Test fun stressGatesMatchTheSourceScopeOfTheirReads() {
         val userDir = File(System.getProperty("user.dir") ?: ".")
         val root = listOf(userDir, File(userDir, ".."), File(userDir, "../.."))
             .firstOrNull { File(it, "Strand/Data/StressDayCurve.swift").isFile }
@@ -161,15 +178,15 @@ class StressWidgetStoredGateTest {
             "the worker's stored gate must route through storedFingerprint",
             worker.contains("StressWidgetRefresh.storedFingerprint("),
         )
-        for (path in listOf(
-            "android/app/src/main/java/com/noop/ui/StressScreen.kt",
-            "android/app/src/main/java/com/noop/widget/StressWidgetRefresh.kt",
-        )) {
-            assertFalse(
-                "$path guards a union read, so it must not gate on hrFingerprintWindow",
-                source(path).contains("hrFingerprintWindow("),
-            )
-        }
+        assertFalse(
+            "the legacy Stress screen guards a union read, not a single device",
+            screen.contains("hrFingerprintWindow("),
+        )
+        assertTrue(
+            "the widget worker must gate and score the same resolved device id",
+            worker.contains("app.repository, deviceId, nowMs, ZoneId.systemDefault(), singleDevice = true") &&
+                worker.contains("todayCurve(app.repository, deviceId, singleDevice = true)"),
+        )
 
         // The Apple producer is the documented twin of StressWidgetProducer and guards the same union
         // reads. Its witness used to be a union SUM, one count and one max across the ids, which holds

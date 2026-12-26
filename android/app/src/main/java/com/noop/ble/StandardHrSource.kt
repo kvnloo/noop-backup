@@ -104,6 +104,8 @@ class StandardHrSource(
      * summary instead. Twin of Swift `Collector.hostReceivedDetail`.
      */
     private val hostReceivedDetail: () -> Boolean = { false },
+    private val onLink: (Boolean) -> Unit = {},
+    private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
 
     /** Live instantaneous fitness-sensor metrics surfaced via [sensorSink]. Any field is null when it
@@ -142,16 +144,14 @@ class StandardHrSource(
     private val adapter: BluetoothAdapter? = bluetoothManager?.adapter
     private val scanner: BluetoothLeScanner? get() = adapter?.bluetoothLeScanner
 
-    private var gatt: BluetoothGatt? = null
+    @Volatile private var gatt: BluetoothGatt? = null
     /** Peripherals seen in the current scan, retained by address so a chosen one survives to connect. */
     private val seen = ConcurrentHashMap<String, BluetoothDevice>()
     /** A device asked to connect before a scan result for it landed (connect-by-address path). */
-    private var pendingConnectAddress: String? = null
 
-    /** The device of the in-flight connection, remembered so a status-133 disconnect can retry it. */
-    private var lastDevice: BluetoothDevice? = null
-    /** Guards the single status-133 (Android GATT_ERROR) auto-retry; reset on a successful connect. */
-    private var retried133 = false
+    private var target: String? = null
+    private var retryCount = 0
+    private val retry = Runnable { target?.let(::dialAddress) }
     /** Logs the FIRST HR sample of a connection only (not every notification); reset on stop/disconnect. */
     private var loggedFirstHr = false
 
@@ -227,7 +227,7 @@ class StandardHrSource(
     /** Stop an in-progress scan. Idempotent. */
     fun stopScan() {
         _scanning.value = false
-        if (adapter?.isEnabled == true) runCatching { scanner?.stopScan(scanCallback) }
+        runCatching { scanner?.stopScan(scanCallback) }
     }
 
     // MARK: - Connecting
@@ -235,21 +235,51 @@ class StandardHrSource(
     /** Connect to the chosen discovered strap (by address) and start streaming its HR. */
     override fun connect(address: String) {
         stopScan()
+        target = address
+        retryCount = 0
+        dialAddress(address)
+    }
+
+    private fun dialAddress(address: String) {
         val device = seen[address] ?: runCatching { adapter?.getRemoteDevice(address) }.getOrNull()
-        if (device == null) { pendingConnectAddress = address; return }
+        if (device == null) { scheduleReconnect(); return }
         connectToDevice(device)
     }
 
+    private fun scheduleReconnect() {
+        if (target == null) return
+        handler.removeCallbacks(retry)
+        val delay = 1_000L shl retryCount.coerceAtMost(6)
+        retryCount = (retryCount + 1).coerceAtMost(6)
+        onLink(false)
+        handler.postDelayed(retry, delay)
+    }
+
+    private fun closeLink() {
+        val old = gatt ?: return
+        gatt = null
+        runCatching { old.disconnect() }
+        runCatching { old.close() }
+        gattConnections?.complete(this, old)
+    }
+
     private fun connectToDevice(device: BluetoothDevice) {
-        lastDevice = device   // remembered so a status-133 disconnect can auto-retry the same strap
+        val queue = gattConnections
+        if (queue == null) { connectToDeviceNow(device); return }
+        queue.submit(this, abort = { link ->
+            if (gatt === link) { closeLink(); scheduleReconnect() }
+        }) { if (target == null) null else connectToDeviceNow(device) }
+    }
+
+    private fun connectToDeviceNow(device: BluetoothDevice): BluetoothGatt? {
+        handler.removeCallbacks(retry)
+        closeLink()
         log("HR-strap: connecting to ${device.address}")
-        // Tear down any prior link first so we never run two GATTs for this source.
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
-        // connectGatt can throw (SecurityException if BLUETOOTH_CONNECT was revoked mid-session,
-        // IllegalArgumentException on a stale device) — never let that crash the app; the caller (and
-        // the SourceCoordinator reconcile guard) treat a failed start as "stay on the previous source".
         gatt = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M_MASK, handler)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             } else {
                 @Suppress("DEPRECATION")
@@ -259,14 +289,17 @@ class StandardHrSource(
             log("HR-strap: connectGatt failed (${it.javaClass.simpleName}: ${it.message})")
             null
         }
+        if (gatt == null) scheduleReconnect()
+        return gatt
     }
 
     /** Tear down: cancel the connection and stop scanning, persisting anything still buffered. Idempotent. */
     override fun stop() {
+        target = null
+        handler.removeCallbacks(retry)
+        gattConnections?.cancelQueued(this)
         stopScan()
-        pendingConnectAddress = null
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
-        gatt = null
+        closeLink()
         loggedFirstHr = false   // a later reconnect should log its first sample again
         loggedFirstSensor = false
         _batteryPct.value = null // a stale charge must not outlive the link
@@ -407,10 +440,6 @@ class StandardHrSource(
             val strap = DiscoveredStrap(address = address, name = name, rssi = result.rssi)
             _discovered.value = upsertByProximity(_discovered.value, strap)
             // Replay a connect intent that arrived before the device was discovered.
-            if (pendingConnectAddress == address) {
-                pendingConnectAddress = null
-                handler.post { connectToDevice(device) }
-            }
         }
     }
 
@@ -428,15 +457,22 @@ class StandardHrSource(
 
     // MARK: - GATT callback
 
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = guardedCallback("connection-state") {
+    private val gattCallback: BluetoothGattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int): Unit = guardedCallback("connection-state") {
+            if (Looper.myLooper() != handler.looper) {
+                handler.post { onConnectionStateChange(g, status, newState) }
+                return@guardedCallback
+            }
+            if (gatt !== g) return@guardedCallback
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     if (status != BluetoothGatt.GATT_SUCCESS) {
                         // CONNECTED reported but with a non-success status — unusual; surface it loudly.
                         log("HR-strap: WARNING connected with non-success status=$status")
                     }
-                    retried133 = false   // a real connection clears the one-shot 133 retry guard
+                    retryCount = 0
+                    gattConnections?.connected(this@StandardHrSource, g)
+                    onLink(true)
                     log("HR-strap: connected (status=$status) — discovering services")
                     logPolarIdentityOnce(g.device)
                     g.discoverServices()
@@ -449,25 +485,14 @@ class StandardHrSource(
                     _batteryPct.value = null // a stale charge must not outlive the link
                     flush(StandardHrFlushReason.DISCONNECT)
                     clearSensorState()
-                    if (gatt === g) { runCatching { g.close() }; gatt = null }
-                    // Hardening: status 133 is Android's infamous generic GATT_ERROR on connect — almost
-                    // always transient. Auto-retry ONCE before telling the user to forget+re-pair.
-                    if (status == GATT_ERROR_133) {
-                        val device = lastDevice
-                        if (!retried133 && device != null) {
-                            retried133 = true
-                            log("HR-strap: connect error 133 — retrying once in 1s")
-                            handler.postDelayed({ connectToDevice(device) }, 1000)
-                        } else {
-                            log("HR-strap: still failing (133) — try forgetting the strap in " +
-                                "Android Settings → Bluetooth, then re-pair.")
-                        }
-                    }
+                    closeLink()
+                    scheduleReconnect()
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = guardedCallback("services-discovered") {
+            if (gatt !== g) return@guardedCallback
             log("HR-strap: services discovered (status=$status)")
             // Keep the silent-return behaviour, but LOG the reason first so #421 isn't blind.
             if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -530,6 +555,7 @@ class StandardHrSource(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
+            if (gatt !== g) return
             if (descriptor.uuid != CCCD) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 log("HR-strap: notifications enabled (CCCD write status=$status)")
@@ -543,6 +569,7 @@ class StandardHrSource(
             ch: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
+            if (gatt !== g) return
             when (ch.uuid) {
                 HEART_RATE_CHAR -> handleHr(value)
                 in FITNESS_SENSOR_UUID16.keys -> handleFitnessSensor(ch.uuid, value)
@@ -553,6 +580,7 @@ class StandardHrSource(
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+            if (gatt !== g) return
             when (ch.uuid) {
                 HEART_RATE_CHAR -> handleHr(ch.value ?: return)
                 in FITNESS_SENSOR_UUID16.keys -> handleFitnessSensor(ch.uuid, ch.value ?: return)
@@ -566,12 +594,14 @@ class StandardHrSource(
             value: ByteArray,
             status: Int,
         ) {
+            if (gatt !== g) return
             if (ch.uuid == BATTERY_CHAR && status == BluetoothGatt.GATT_SUCCESS) handleBattery(value)
         }
 
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+            if (gatt !== g) return
             if (ch.uuid == BATTERY_CHAR && status == BluetoothGatt.GATT_SUCCESS) handleBattery(ch.value ?: return)
         }
     }

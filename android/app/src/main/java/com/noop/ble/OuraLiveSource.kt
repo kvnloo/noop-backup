@@ -1603,7 +1603,7 @@ class OuraLiveSource(
                         log("Oura: WARNING connected with non-success status=$status")
                     }
                     cancelConnectWatchdog()   // connection established, stop the watchdog
-                    gattConnections?.complete(this@OuraLiveSource, g)
+                    gattConnections?.connected(this@OuraLiveSource, g)
                     // Surface the stable identity address (the MAC that survives RPA rotation) so the
                     // registry can persist it for future connects. This fixes the stale-RPA root cause.
                     runCatching { onIdentityAddress(g.device.address) }

@@ -304,6 +304,8 @@ class WhoopConnectionService : Service() {
             return START_NOT_STICKY
         }
 
+        (application as NoopApplication).sourceCoordinator.start()
+
         // Listen for the OS Bluetooth radio toggling so turning it off tears the link down at once (#314).
         // Guarded so repeat onStartCommands (every connect / OS restart) don't stack registrations.
         if (!bluetoothReceiverRegistered) {
@@ -472,6 +474,9 @@ class WhoopConnectionService : Service() {
                     // tick leaves the stored curve alone instead of blanking it, and the widget keeps
                     // whatever the last scoring pass produced.
                     val nowMs = System.currentTimeMillis()
+                    val app = application as NoopApplication
+                    val widgetId = app.widgetHrOwner(nowMs / 1000L)
+                    val widgetLive = app.sourceCoordinator.liveForDevice(widgetId)
                     val stressCurve = if (
                         StressWidgetProducer.shouldRescore(
                             nowMs, lastStressScoreAtMs, STRESS_RESCORE_INTERVAL_MS,
@@ -504,7 +509,7 @@ class WhoopConnectionService : Service() {
                         // unread; withholding one from a widget that IS placed is the reported bug.
                         val curve = if (widgetPlaced != false) {
                             StressWidgetProducer.todayCurve(
-                                repo, (application as NoopApplication).activeDeviceId,
+                                repo, widgetId, singleDevice = true,
                             )
                         } else {
                             null
@@ -526,7 +531,6 @@ class WhoopConnectionService : Service() {
                     } else {
                         null
                     }
-                    val wearable = (application as NoopApplication).sourceCoordinator.focusedWearableLive()
                     WidgetSnapshotStore.push(
                         this@WhoopConnectionService,
                         WidgetSnapshot(
@@ -536,11 +540,9 @@ class WhoopConnectionService : Service() {
                             // strain. Widget-only carry, so it shows the same day as Today. (#516/#911)
                             restPct = dayState.widgetRest,
                             effortPct = dayState.widgetEffort,
-                            heartRate = if (wearable == null) state.heartRate else wearable.heartRate,
-                            batteryPct = (wearable?.batteryPct ?: state.batteryPct.takeIf {
-                                wearable == null && ble.activeDeviceIsWhoop
-                            })?.roundToInt(),
-                            connected = wearable?.connected ?: state.connected,
+                            heartRate = widgetLive.heartRate,
+                            batteryPct = widgetLive.batteryPct?.roundToInt(),
+                            connected = widgetLive.connected,
                             stressSeries = stressCurve?.points ?: emptyList(),
                             stressDay = stressCurve?.epochDay,
                             updatedAtMs = nowMs,

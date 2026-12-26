@@ -64,6 +64,8 @@ class HuamiHrSource(
     private val log: (String) -> Unit = {},
     /** Fired with the band's battery percent (0–100) when read off 0x2A19. */
     private val onBattery: (Int) -> Unit = {},
+    private val onLink: (Boolean) -> Unit = {},
+    private val gattConnections: GattConnectQueue? = null,
 ) : LiveHrSource {
 
     /** A Huami-family device seen during a scan (UI affordance). */
@@ -91,11 +93,11 @@ class HuamiHrSource(
     private val adapter: BluetoothAdapter? = bluetoothManager?.adapter
     private val scanner: BluetoothLeScanner? get() = adapter?.bluetoothLeScanner
 
-    private var gatt: BluetoothGatt? = null
+    @Volatile private var gatt: BluetoothGatt? = null
     private val seen = ConcurrentHashMap<String, BluetoothDevice>()
-    private var pendingConnectAddress: String? = null
-    private var lastDevice: BluetoothDevice? = null
-    private var retried133 = false
+    private var target: String? = null
+    private var retryCount = 0
+    private val retry = Runnable { target?.let(::dialAddress) }
     private var loggedFirstHr = false
 
     private val handler = Handler(Looper.getMainLooper())
@@ -139,25 +141,58 @@ class HuamiHrSource(
 
     fun stopScan() {
         _scanning.value = false
-        if (adapter?.isEnabled == true) runCatching { scanner?.stopScan(scanCallback) }
+        runCatching { scanner?.stopScan(scanCallback) }
     }
 
     // MARK: - Connecting
 
     override fun connect(address: String) {
         stopScan()
-        _needsPairing.value = null
+        target = address
+        retryCount = 0
+        dialAddress(address)
+    }
+
+    private fun dialAddress(address: String) {
         val device = seen[address] ?: runCatching { adapter?.getRemoteDevice(address) }.getOrNull()
-        if (device == null) { pendingConnectAddress = address; return }
+        if (device == null) { scheduleReconnect(); return }
         connectToDevice(device)
     }
 
+    private fun scheduleReconnect() {
+        if (target == null) return
+        handler.removeCallbacks(retry)
+        val delay = 1_000L shl retryCount.coerceAtMost(6)
+        retryCount = (retryCount + 1).coerceAtMost(6)
+        onLink(false)
+        handler.postDelayed(retry, delay)
+    }
+
+    private fun closeLink() {
+        val old = gatt ?: return
+        gatt = null
+        runCatching { old.disconnect() }
+        runCatching { old.close() }
+        gattConnections?.complete(this, old)
+    }
+
     private fun connectToDevice(device: BluetoothDevice) {
-        lastDevice = device
+        val queue = gattConnections
+        if (queue == null) { connectToDeviceNow(device); return }
+        queue.submit(this, abort = { link ->
+            if (gatt === link) { closeLink(); scheduleReconnect() }
+        }) { if (target == null) null else connectToDeviceNow(device) }
+    }
+
+    private fun connectToDeviceNow(device: BluetoothDevice): BluetoothGatt? {
+        handler.removeCallbacks(retry)
+        closeLink()
         log("Huami: connecting to ${device.address}")
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
         gatt = runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE,
+                    BluetoothDevice.PHY_LE_1M_MASK, handler)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             } else {
                 @Suppress("DEPRECATION")
@@ -167,13 +202,16 @@ class HuamiHrSource(
             log("Huami: connectGatt failed (${it.javaClass.simpleName}: ${it.message})")
             null
         }
+        if (gatt == null) scheduleReconnect()
+        return gatt
     }
 
     override fun stop() {
+        target = null
+        handler.removeCallbacks(retry)
+        gattConnections?.cancelQueued(this)
         stopScan()
-        pendingConnectAddress = null
-        gatt?.let { runCatching { it.disconnect(); it.close() } }
-        gatt = null
+        closeLink()
         loggedFirstHr = false
         _batteryPct.value = null
         flush()
@@ -232,20 +270,23 @@ class HuamiHrSource(
             val i = list.indexOfFirst { it.address == address }
             if (i >= 0) list[i] = dev else list.add(dev)
             _discovered.value = list
-            if (pendingConnectAddress == address) {
-                pendingConnectAddress = null
-                handler.post { connectToDevice(device) }
-            }
         }
     }
 
     // MARK: - GATT callback
 
-    private val gattCallback = object : BluetoothGattCallback() {
-        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = guarded("connection-state") {
+    private val gattCallback: BluetoothGattCallback = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int): Unit = guarded("connection-state") {
+            if (Looper.myLooper() != handler.looper) {
+                handler.post { onConnectionStateChange(g, status, newState) }
+                return@guarded
+            }
+            if (gatt !== g) return@guarded
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    retried133 = false
+                    retryCount = 0
+                    gattConnections?.connected(this@HuamiHrSource, g)
+                    onLink(true)
                     log("Huami: connected (status=$status) — discovering services")
                     g.discoverServices()
                 }
@@ -254,23 +295,14 @@ class HuamiHrSource(
                     loggedFirstHr = false
                     _batteryPct.value = null
                     flush()
-                    if (gatt === g) { runCatching { g.close() }; gatt = null }
-                    if (status == GATT_ERROR_133) {
-                        val device = lastDevice
-                        if (!retried133 && device != null) {
-                            retried133 = true
-                            log("Huami: connect error 133 — retrying once in 1s")
-                            handler.postDelayed({ connectToDevice(device) }, 1000)
-                        } else {
-                            log("Huami: still failing (133) — try forgetting the band in Android " +
-                                "Settings → Bluetooth, then re-pair.")
-                        }
-                    }
+                    closeLink()
+                    scheduleReconnect()
                 }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = guarded("services-discovered") {
+            if (gatt !== g) return@guarded
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 log("Huami: WARNING service discovery failed (status=$status) — giving up on this band")
                 return@guarded
@@ -299,6 +331,7 @@ class HuamiHrSource(
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (gatt !== g) return
             if (descriptor.uuid != CCCD) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 log("Huami: notifications enabled (CCCD write status=$status)")
@@ -310,22 +343,26 @@ class HuamiHrSource(
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray) {
+            if (gatt !== g) return
             handleHr(ch.uuid, value)
         }
 
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, ch: BluetoothGattCharacteristic) {
+            if (gatt !== g) return
             handleHr(ch.uuid, ch.value ?: return)
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, value: ByteArray, status: Int) {
+            if (gatt !== g) return
             if (ch.uuid == BATTERY_CHAR && status == BluetoothGatt.GATT_SUCCESS) handleBattery(value)
         }
 
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicRead(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
+            if (gatt !== g) return
             if (ch.uuid == BATTERY_CHAR && status == BluetoothGatt.GATT_SUCCESS) handleBattery(ch.value ?: return)
         }
     }

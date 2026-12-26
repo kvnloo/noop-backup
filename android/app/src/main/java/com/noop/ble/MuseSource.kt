@@ -237,7 +237,7 @@ class MuseSource(
                 BluetoothProfile.STATE_CONNECTED -> {
                     retried133 = false
                     retryCount = 0
-                    gattConnections?.complete(this@MuseSource, g)
+                    gattConnections?.connected(this@MuseSource, g)
                     onLink(true)
                     log("Muse: connected (status=$status) — discovering services")
                     g.discoverServices()

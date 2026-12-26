@@ -150,6 +150,7 @@ internal object StressWidgetProducer {
         personalBaseline: Boolean = false,
         nowSeconds: Long = System.currentTimeMillis() / 1000L,
         zone: ZoneId = ZoneId.systemDefault(),
+        singleDevice: Boolean = false,
     ): Curve? = withContext(Dispatchers.Default) {
         // OFF the caller's dispatcher, because one caller is a LaunchedEffect body and that means the
         // main thread. Room's suspend DAOs move the queries themselves, but the row merge and
@@ -162,7 +163,8 @@ internal object StressWidgetProducer {
             val day = window.day.toEpochDay()
             val from = window.fromEpochSecond
 
-            val fingerprint = repo.hrUnionFingerprint(deviceId, from, nowSeconds)
+            val fingerprint = if (singleDevice) "$deviceId:${repo.hrFingerprintWindow(deviceId, from, nowSeconds)}"
+                else repo.hrUnionFingerprint(deviceId, from, nowSeconds)
             // Fingerprint the same source union that hrSamplesUnion reads: a backfill under an archived
             // strap or canonical import must invalidate the curve even when the active strap is idle.
             // The source ids are part of the witness, so switching active sources cannot replay a
@@ -179,17 +181,20 @@ internal object StressWidgetProducer {
                 return@runCatching Curve(memoHit.points, day, memoHit.activityMaskedHours)
             }
 
-            val hr = repo.hrSamplesUnion(deviceId, from, nowSeconds, limit = 200_000)
+            val hr = if (singleDevice) repo.hrSamplesForDevice(deviceId, from, nowSeconds, limit = 200_000)
+                else repo.hrSamplesUnion(deviceId, from, nowSeconds, limit = 200_000)
             val result = if (hr.size < DaytimeStress.minHourHrSamples) {
                 // Too little signal to score honestly. An EMPTY curve, not a null: this is a real
                 // answer about today, and the widget should drop yesterday's line rather than keep it.
                 DaytimeStress.Result.EMPTY
             } else {
-                val rr = repo.rrIntervalsUnion(deviceId, from, nowSeconds, limit = 200_000)
+                val rr = if (singleDevice) repo.rrIntervalsForDevice(deviceId, from, nowSeconds, limit = 200_000)
+                else repo.rrIntervalsUnion(deviceId, from, nowSeconds, limit = 200_000)
                 // Wrist accelerometer for the motion gate, so an ambulatory hour reads as exertion
                 // rather than as stress. Empty on hardware or imports without gravity, which degrades
                 // to no masking exactly as the screen does.
-                val gravity = repo.gravitySamplesUnion(deviceId, from, nowSeconds, limit = 200_000)
+                val gravity = if (singleDevice) repo.gravitySamplesForDevice(deviceId, from, nowSeconds, limit = 200_000)
+                else repo.gravitySamplesUnion(deviceId, from, nowSeconds, limit = 200_000)
                 val tzOffsetSeconds =
                     zone.rules.getOffset(Instant.ofEpochSecond(nowSeconds)).totalSeconds.toLong()
                 val mode = selectedDaytimeStressMode(

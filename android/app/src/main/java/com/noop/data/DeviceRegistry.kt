@@ -63,6 +63,7 @@ class DeviceRegistry(
      */
     suspend fun setActive(id: String, now: Long = System.currentTimeMillis() / 1000) {
         transactor.run {
+            if (dao.pairedDevice(id)?.status == DeviceStatus.disabled.name) return@run
             dao.demoteActive()
             dao.promote(id, now)
         }
@@ -85,7 +86,7 @@ class DeviceRegistry(
             val serial = dao.pairedDevice(serialId)
             if (serial != null) {
                 dao.upsertPairedDevice(serial.copy(peripheralId = active.peripheralId, model = active.model,
-                                                   status = "active", lastSeenAt = active.lastSeenAt))
+                                                   status = active.status, lastSeenAt = active.lastSeenAt))
             } else {
                 dao.upsertPairedDevice(active.copy(id = serialId))
             }
@@ -148,6 +149,22 @@ class DeviceRegistry(
         dao.reKeyLiftProgramItems(from, to); dao.deleteLiftProgramItemsFor(from)
         dao.reKeyLiftSessions(from, to); dao.deleteLiftSessionsFor(from)
         dao.reKeyLiftSets(from, to); dao.deleteLiftSetsFor(from)
+    }
+
+    /** Toggle connection membership without deleting pairing or samples. Stored in the existing status column. */
+    suspend fun setConnectionEnabled(id: String, enabled: Boolean) = transactor.run {
+        val row = dao.pairedDevice(id) ?: return@run
+        if (enabled && row.status == DeviceStatus.disabled.name) {
+            val status = if (dao.activeDeviceId() == null) DeviceStatus.active else DeviceStatus.paired
+            dao.upsertPairedDevice(row.copy(status = status.name))
+        } else if (!enabled && (row.status == DeviceStatus.active.name || row.status == DeviceStatus.paired.name)) {
+            dao.upsertPairedDevice(row.copy(status = DeviceStatus.disabled.name))
+            if (row.status == DeviceStatus.active.name) {
+                dao.pairedDevices().firstOrNull { it.status == DeviceStatus.paired.name }?.let {
+                    dao.promote(it.id, it.lastSeenAt)
+                }
+            }
+        }
     }
 
     /** Archive a device — keeps its row and samples (invariant I4). */

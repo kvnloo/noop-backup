@@ -57,7 +57,7 @@ data class DayOwnershipRow(
 )
 
 /** Lifecycle of a paired device. Stored as the lowercase enum name (Swift `DeviceStatus` rawValue). */
-enum class DeviceStatus { active, paired, archived }
+enum class DeviceStatus { active, paired, archived, disabled }
 
 /** How a device's data reaches the store. Stored as the enum name (Swift `SourceKind` rawValue).
  *  [ftms] = a live FTMS gym machine (treadmill / indoor bike / rower / cross-trainer).

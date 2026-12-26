@@ -375,6 +375,7 @@ fun WorkoutsScreen(vm: AppViewModel) {
         ManualWorkoutDialog(
             editing = target.editing,
             isCopy = target.isCopy,
+            recordingDeviceId = remember(target) { vm.workoutRecordingDeviceId() },
             onDismiss = { dialog = null },
             onSave = { row, replacing ->
                 vm.saveManualWorkout(row, replacing)
@@ -2047,6 +2048,7 @@ private fun Cell(text: String, modifier: Modifier, color: Color? = null) {
 private fun ManualWorkoutDialog(
     editing: WorkoutRow?,
     isCopy: Boolean = false,
+    recordingDeviceId: String,
     onDismiss: () -> Unit,
     onSave: (row: WorkoutRow, replacing: WorkoutRow?) -> Unit,
 ) {
@@ -2109,7 +2111,7 @@ private fun ManualWorkoutDialog(
         // A manual workout ALWAYS lives under the strap source (where live-tracked sessions land), so
         // a "duplicate as manual" of an imported apple-health/whoop row never writes back to it.
         val base = WorkoutEditing.buildManualRowFromSpan(
-            deviceId = "my-whoop",
+            deviceId = editing?.takeIf { !isCopy && it.source == "manual" }?.deviceId ?: recordingDeviceId,
             startSeconds = (startMillis / 1000L).coerceAtMost(nowSec),
             endSeconds = endMillis / 1000L,
             sport = sport,

@@ -66,6 +66,14 @@ class DevicePillStateTest {
     }
 
     @Test
+    fun linkAndFocusAreIndependent() {
+        assertEquals("Paired · Live", devicePillState(false, false, false, false, true).label)
+        assertEquals("Active · Live", devicePillState(false, true, false, false, true).label)
+        assertEquals("Paired", devicePillState(false, false, false, false, false).label)
+        assertEquals("Connected · not paired", devicePillState(false, false, false, true, true).label)
+    }
+
+    @Test
     fun historyLayoutLine_formatsObservedHistoricalRecordVersion() {
         assertEquals("v25 history", historyLayoutLine(25))
         assertNull(historyLayoutLine(null))

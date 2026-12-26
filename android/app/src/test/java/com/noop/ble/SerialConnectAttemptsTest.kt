@@ -72,6 +72,28 @@ class SerialConnectAttemptsTest {
         assertEquals(listOf("dial:old-whoop", "dial:new-whoop"), h.events)
     }
 
+    @Test fun aFullBudgetWaitsWithoutClosingLiveLinksAndStaleCallbacksDoNotFreeSlots() {
+        val events = mutableListOf<String>()
+        var seen = emptyMap<Any, DialState>()
+        val queue = SerialConnectAttempts<Any>(linkBudget = 2, publish = { seen = it }) { { } }
+        fun submit(owner: String, gatt: Any) = queue.submit(owner,
+            abort = { events += "abort:$owner" }, start = { events += "dial:$owner"; gatt })
+        val old = Any(); val b = Any(); val c = Any()
+        submit("a", old); queue.connected("a", old)
+        submit("b", b); queue.connected("b", b)
+        submit("c", c); submit("removed", Any()); queue.cancelQueued("removed")
+        assertEquals(DialState.AT_CAPACITY, seen["c"])
+        assertEquals(listOf("dial:a", "dial:b"), events)
+        queue.complete("a", Any())
+        assertEquals(DialState.AT_CAPACITY, seen["c"])
+        queue.complete("a", old)
+        assertEquals(listOf("dial:a", "dial:b", "dial:c"), events)
+        queue.complete("a", old)
+        assertEquals(DialState.CONNECTING, seen["c"])
+        queue.connected("c", c)
+        assertEquals(emptyMap<Any, DialState>(), seen)
+    }
+
     @Test fun soloWhoopHasNoNewTimeout() {
         val h = Harness()
         val contender = Any()

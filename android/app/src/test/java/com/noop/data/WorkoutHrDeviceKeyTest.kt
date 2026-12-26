@@ -48,41 +48,14 @@ class WorkoutHrDeviceKeyTest {
         )
     }
 
-    @Test fun `manual row reads HR under the active union, not its stored placeholder id`() {
-        // #836: a manual row reads the #814 union (active strap first, canonical "my-whoop" second) rather
-        // than its own stored id, because that id is not reliably the recording strap. Byte-parity with the
-        // Swift twin, which has always kept manual rows off the single-id path.
-        assertEquals(
-            listOf("whoop-aabbcc", "my-whoop"),
-            WhoopRepository.workoutHrDeviceIds("manual", "whoop-aabbcc", activeStrapId = "whoop-aabbcc"),
-        )
+    @Test fun `manual workout charts use pinned strap even after the other strap connects`() {
+        assertEquals(listOf("polar-a"), WhoopRepository.workoutHrDeviceIds("manual", "polar-a", "polar-b"))
+        assertEquals(listOf("polar-b"), WhoopRepository.workoutHrDeviceIds("manual", "polar-b", "polar-a"))
     }
 
-    @Test fun `manual row ignores its stored strap id when a DIFFERENT strap is active`() {
-        // The divergent case, pinned explicitly: before #1039 a manual row keyed on its stored deviceId, so
-        // this returned ["whoop-aabbcc"]. It now returns the active union instead, which is the deliberate
-        // trade — see workoutHrDeviceIds' doc. Asserting it here rather than at rowDeviceId == activeStrapId
-        // (where the old and new rules happen to agree) is the whole point: that is the only shape that can
-        // tell the two rules apart, so without it a regression to per-row keying passes the suite silently.
-        //
-        // It matters because both buildManualRow callers write source "manual" with DIFFERENT ids — the
-        // Workouts screen passes "my-whoop", AutoWorkoutNudge passes the active strap id — so a nudge-created
-        // row genuinely does carry a real recording strap that this rule declines to use.
-        assertEquals(
-            listOf("whoop-ddeeff", "my-whoop"),
-            WhoopRepository.workoutHrDeviceIds("manual", "whoop-aabbcc", activeStrapId = "whoop-ddeeff"),
-        )
-    }
-
-    @Test fun `the read key never exceeds the two ids hrWindowStats consumes`() {
-        // fillWorkoutHrFromStrap calls hrWindowStats(hrIds[0], hrIds.getOrElse(1) { hrIds[0] }, ...) — exactly
-        // two. A third id would be silently dropped, so any future widening of this key has to fail here
-        // first rather than lose a read at the call site.
-        for (source in listOf("manual", "apple-health", "activity-file", "whoop-aabbcc-noop", "my-whoop-noop")) {
-            for (active in listOf("my-whoop", "whoop-aabbcc")) {
-                val ids = WhoopRepository.workoutHrDeviceIds(source, "whoop-ddeeff", activeStrapId = active)
-                assertTrue("$source/$active produced ${ids.size} ids", ids.isNotEmpty() && ids.size <= 2)
-            }
+    @Test fun `charts never combine two devices even if both have HR in the same window`() {
+        for (source in listOf("manual", "apple-health", "activity-file", "whoop-aabbcc-noop")) {
+            assertEquals(1, WhoopRepository.workoutHrDeviceIds(source, "whoop-ddeeff", "my-whoop").size)
         }
     }
 
@@ -108,43 +81,7 @@ class WorkoutHrDeviceKeyTest {
         )
     }
 
-    @Test fun `manual workout on a re-added strap reads the active union, not the stale my-whoop`() {
-        // #836/#928 (bartmuskala): a manual workout is always stored under deviceId "my-whoop"
-        // (WorkoutEditing.buildManualRow), regardless of which strap actually recorded the live HR. On a
-        // re-added or second strap, the live trace banks under the strap's fresh id ("whoop-aabbcc"), not
-        // under "my-whoop" — so reading only "my-whoop" (the pre-fix behaviour) hit an empty window and
-        // left Avg HR / Effort blank. The union reads the active strap first, so it finds the trace.
-        assertEquals(
-            listOf("whoop-aabbcc", "my-whoop"),
-            WhoopRepository.workoutHrDeviceIds("manual", rowDeviceId = "my-whoop", activeStrapId = "whoop-aabbcc"),
-        )
-    }
-
-    @Test fun `passing the canonical id as activeStrapId defeats the union entirely`() {
-        // #1601 (bartmuskala again, same symptom as the test above): the union fix only works if the
-        // caller HANDS IT the active strap. `fillWorkoutHrFromStrap` took a `strapDeviceId` defaulting to
-        // the canonical id and both UI call sites left it defaulted, so an imported row resolved to the
-        // canonical id ALONE — while the detail sheet's chart, zones and HR-recovery resolved the real
-        // union. The graph found the trace and the Avg HR fill did not, so a Health Connect session
-        // rendered "AVG –" beside a populated curve and a full zone split drawn from the same samples.
-        //
-        // This pins the asymmetry rather than the call site (which is a ViewModel hop and not reachable
-        // from a Robolectric-free suite): the two inputs resolve to DIFFERENT id sets, and the canonical
-        // one is a strict subset that cannot see a non-canonical strap's samples.
-        val viaActive = WhoopRepository.workoutHrDeviceIds(
-            "health-connect", rowDeviceId = "health-connect", activeStrapId = "whoop-aabbcc")
-        val viaCanonicalConstant = WhoopRepository.workoutHrDeviceIds(
-            "health-connect", rowDeviceId = "health-connect", activeStrapId = "my-whoop")
-
-        assertEquals(listOf("whoop-aabbcc", "my-whoop"), viaActive)
-        assertEquals(listOf("my-whoop"), viaCanonicalConstant)
-        assertTrue(
-            "the canonical constant must be a STRICT subset — that is why the fill missed the trace",
-            viaActive.containsAll(viaCanonicalConstant) && viaActive.size > viaCanonicalConstant.size,
-        )
-        assertFalse(
-            "and it cannot see the strap that actually recorded the session",
-            viaCanonicalConstant.contains("whoop-aabbcc"),
-        )
+    @Test fun `canonical WHOOP manual workout remains pinned when a second device is live`() {
+        assertEquals(listOf("my-whoop"), WhoopRepository.workoutHrDeviceIds("manual", "my-whoop", "polar-a"))
     }
 }

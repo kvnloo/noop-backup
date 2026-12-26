@@ -7,7 +7,6 @@ import androidx.annotation.StringRes
 import android.util.Log
 import com.noop.ble.GattConnectQueue
 import com.noop.ble.SourceCoordinator
-import com.noop.ble.SourceIdentity
 import com.noop.ble.WhoopBleClient
 import com.noop.ble.WhoopModel
 import com.noop.data.DeviceRegistry
@@ -111,18 +110,38 @@ class NoopApplication : Application() {
 
     private val gattConnections by lazy { GattConnectQueue() }
 
-    /** Focus and WHOOP sample attribution are independent when a ring or headband is selected. */
+    internal suspend fun hrOwnerForWindow(day: String, from: Long, to: Long): String {
+        val owners = com.noop.analytics.RegistryDayOwnerSource(deviceRegistry)
+        return com.noop.analytics.IntelligenceEngine.resolveDayOwner(
+            repository, owners, owners.candidatePriorities(), day, from, to,
+            WhoopBleClient.DEFAULT_DEVICE_ID,
+        )
+    }
+
+    private data class WidgetOwner(val zone: java.time.ZoneId, val day: java.time.LocalDate,
+        val checkedAt: Long, val id: String)
+    @Volatile private var widgetOwner: WidgetOwner? = null
+
+    internal suspend fun widgetHrOwner(now: Long = System.currentTimeMillis() / 1000): String {
+        val zone = java.time.ZoneId.systemDefault()
+        val day = java.time.Instant.ofEpochSecond(now).atZone(zone).toLocalDate()
+        widgetOwner?.takeIf { it.zone == zone && it.day == day && now - it.checkedAt in 0L..9L }
+            ?.let { return it.id }
+        return hrOwnerForWindow(day.toString(), day.atStartOfDay(zone).toEpochSecond(), now).also {
+            widgetOwner = WidgetOwner(zone, day, now, it)
+        }
+    }
+
+    /** The single legacy WHOOP transport is pinned independently of Live focus. */
     private fun resolveWhoopStartup(): Triple<String, Boolean, Boolean> {
         val id = activeDeviceId
         val rows = runCatching { runBlocking { deviceRegistry.all() } }.getOrNull()
-        val row = rows?.firstOrNull { it.id == id }
-        if (row == null || SourceIdentity.isWhoop(row)) return Triple(id, true, true)
-        if (!SourceCoordinator.isConcurrent(row)) return Triple(WhoopBleClient.DEFAULT_DEVICE_ID, false, false)
+            ?: return Triple(id, true, true)
         val savedAddress = NoopPrefs.lastDevice(applicationContext)?.first
         val whoop = rows.firstOrNull { savedAddress != null && it.peripheralId.equals(savedAddress, true) &&
-            SourceIdentity.isWhoop(it) && it.status != com.noop.data.DeviceStatus.archived.name }
+            SourceCoordinator.isWhoopTransport(it) && SourceCoordinator.enabled(it) }
             ?: SourceCoordinator.preferredWhoopRow(rows)
-        return Triple(whoop?.id ?: WhoopBleClient.DEFAULT_DEVICE_ID, true, false)
+        return Triple(whoop?.id ?: WhoopBleClient.DEFAULT_DEVICE_ID, whoop != null, whoop?.id == id)
     }
 
     private val whoopStartup by lazy { resolveWhoopStartup() }
@@ -143,19 +162,21 @@ class NoopApplication : Application() {
             // reach the WHOOP flow before SourceCoordinator has wired up and asserted it.
             if (!allowWhoop) setWhoopIsActiveDevice(false)
             setWhoopFocused(focusWhoop)
+            if (allowWhoop) preferredAddress = runCatching {
+                runBlocking { deviceRegistry.all().firstOrNull { it.id == startupId }?.peripheralId }
+            }.getOrNull()
             // Apply the persisted "Debug logging" preference at the composition root so the low-level
             // client never has to read the UI/prefs layer. Default OFF — see WhoopBleClient.debugLogcat.
             debugLogcat = NoopPrefs.debugLogging(applicationContext)
         }
     }
 
-    /** Owns the independent ring/headband links; the WHOOP client retains its own lifecycle. */
+    /** Reconciles all registered BLE devices, sharing one app-level dial queue. */
     val sourceCoordinator: SourceCoordinator by lazy {
         SourceCoordinator(
             context = applicationContext,
             registry = deviceRegistry,
             repository = repository,
-            liveSink = { hr, rr -> ble.publishExternalLiveHr(hr, rr) },
             // #74: reconnect on the PERSISTED family, not the WhoopModel.WHOOP4 default - otherwise a
             // 5/MG WHOOP->WHOOP switch rescans the wrong service and misses the 5/MG direct-bond fast
             // path (status=133 on an OS-bonded strap). Mirrors macOS AppModel.scan() reading the persisted
@@ -166,6 +187,14 @@ class NoopApplication : Application() {
             // `onBluetoothRadioOn` bringing it straight back — every Bluetooth toggle reached it, and it
             // clears `intentionalDisconnect` before reconnecting. Swift twin: AppModel.wireSourceCoordinator.
             startWhoop = { ble.setWhoopIsActiveDevice(true); ble.connect(persistedWhoopModel()) },
+            startRegisteredWhoop = { row ->
+                ble.setWhoopIsActiveDevice(true)
+                val model = com.noop.protocol.DeviceFamily.forRegistryDevice(row.model, row.brand)
+                    ?.let { com.noop.ble.establishedWhoopModel(true, it) } ?: persistedWhoopModel()
+                val saved = NoopPrefs.lastDevice(applicationContext)
+                if (saved != null && row.peripheralId.equals(saved.first, true)) ble.reconnectToAddress(saved.first, saved.second)
+                else ble.connectFromSystem(model)
+            },
             stopWhoop = { ble.setWhoopIsActiveDevice(false); ble.disconnect() },
             // Multi-WHOOP (MW-2/MW-3): pin the connection to the active WHOOP's persisted address and
             // re-attribute live samples to it on a WHOOP→WHOOP switch. Both inert on the single-WHOOP
@@ -175,13 +204,14 @@ class NoopApplication : Application() {
             // Generic-HR connect lifecycle → the SAME in-app strap log the user exports, so a
             // "connected but no data" report (issue #421) is no longer blind to the Polar/Wahoo/etc path.
             straplog = { ble.externalLog(it) },
-            // A generic strap's standard battery (0x180F) → the same live battery field the WHOOP uses.
-            batterySink = { pct -> ble.publishExternalBattery(pct) },
             initialActiveDeviceId = activeDeviceId,
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate),
             gattConnections = gattConnections,
             setWhoopFocused = { ble.setWhoopFocused(it) },
-            initialWhoopId = whoopStartup.first.takeIf { whoopStartup.second && !whoopStartup.third },
+            initialWhoopId = whoopStartup.first.takeIf { whoopStartup.second },
+            whoopQueueOwner = ble,
+            whoopState = ble.state,
+            releaseWhoop = { ble.setWhoopIsActiveDevice(false); ble.releaseStrap() },
         )
     }
 

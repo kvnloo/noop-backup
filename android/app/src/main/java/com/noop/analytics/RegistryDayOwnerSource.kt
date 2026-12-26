@@ -19,8 +19,9 @@ import com.noop.protocol.DeviceFamily
 class RegistryDayOwnerSource(private val registry: DeviceRegistry) : IntelligenceEngine.DayOwnerSource {
 
     override suspend fun candidatePriorities(): List<Pair<String, Int>> {
-        val activeId = registry.activeDeviceId()
-        return registry.all()
+        // A UI focus change must never change an analytical owner. Preserve WHOOP continuity,
+        // then use oldest paired live source, with id as the stable tie-break.
+        return registry.all().sortedWith(compareBy({ it.addedAt }, { it.id }))
             .map { d ->
                 val isImport = d.sourceKind == SourceKind.cloudImport.name ||
                     d.sourceKind == SourceKind.fileImport.name
@@ -28,10 +29,11 @@ class RegistryDayOwnerSource(private val registry: DeviceRegistry) : Intelligenc
                 // full-day WHOOP CSV/cloud import keeps ownership of a day it has HR for; the ride only
                 // wins a day nothing else covers. Mirrors Swift IntelligenceEngine.resolveDayOwner.
                 val priority = when {
-                    d.id == activeId -> 0
-                    d.status == DeviceStatus.archived.name -> 4
+                    d.status == DeviceStatus.archived.name || d.status == DeviceStatus.disabled.name -> 4
                     d.sourceKind == SourceKind.activityFile.name -> 3
                     isImport -> 2
+                    d.brand.equals("WHOOP", true) &&
+                        d.sourceKind in setOf(SourceKind.liveBLE.name, SourceKind.historyBLE.name) -> 0
                     else -> 1
                 }
                 d.id to priority

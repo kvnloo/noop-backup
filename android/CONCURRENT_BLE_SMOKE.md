@@ -1,0 +1,8 @@
+# Concurrent BLE smoke test (hardware not tested)
+
+1. Update a WHOOP-only test install from 561 to 562. On a 4.0 and a 5/MG separately, verify live HR, relaunch with background on and off, out-of-range reconnect, and history sync on the same device id.
+2. Pair one WHOOP, Oura, Muse, two standard HR straps (different HR), and one FTMS machine. Confirm each card describes its own link and charge. Switch Live across all six without reconnecting or resetting the others. Confirm Today and the widget show one source; start a workout, change Live focus, and verify the workout keeps its starting HR source.
+3. Move one strap out of range, then bring it back. Disable, re-enable, and remove another row while the rest are streaming. Lose Bluetooth permission and radio access separately; restore them and check reconnect. Add a seventh GATT device: its own row should say it is waiting, then connect when a slot opens without eviction.
+4. Pair an Oura that is still claimed by its app. Background reconnect must not install a key. Only the existing explicit pairing step can authorize that; other links must stay up in either case.
+5. Add two WHOOPs. The second waits without taking over the first. Disable the first, check the restart note, then relaunch with the first still disabled and verify the second can sync under its own id.
+6. Verify Garmin BLE HR broadcast in the standard HR path and one each supported Amazfit/Zepp and Mi Band device in the Huami path. Pairing still requires discoverable ads recognized by the respective wizard; this does not add arbitrary BLE, Classic Bluetooth, or ANT+ protocols.

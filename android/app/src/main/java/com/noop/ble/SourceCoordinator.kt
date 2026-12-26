@@ -18,17 +18,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/**
- * The registry's active id selects the display, not the radio, for WHOOP/Oura/Muse.
- * One ring and one headband can run alongside the existing WHOOP client. Other strap types
- * retain the legacy exclusive mode. Driver lifecycles are reconciled under [reconcileLock];
- * persistence and live readouts are always scoped to the driver that produced the data.
- */
+/** Registry membership owns links; focus only selects a readout. */
 class SourceCoordinator(
     /** Android [Context] for the strap source's own scanner/GATT. Non-null in production (set at the
      *  composition root); nullable ONLY so the registry-driven paths (e.g. identity adoption) are
@@ -39,8 +35,7 @@ class SourceCoordinator(
      *  reason as [context] — required at the single strap-path use site, untouched by the WHOOP/adoption
      *  paths. */
     private val repository: WhoopRepository?,
-    /** Push a strap's live HR/R-R into whatever the UI observes (e.g. `ble::publishExternalLiveHr`). */
-    private val liveSink: (hr: Int, rr: List<Int>) -> Unit,
+    @Suppress("UNUSED_PARAMETER") liveSink: (hr: Int, rr: List<Int>) -> Unit = { _, _ -> },
     /** Re-trigger WHOOP's EXISTING scan/connect entry point (e.g. `AppViewModel.connect`). */
     private val startWhoop: () -> Unit,
     /** Pause WHOOP via its EXISTING teardown (e.g. `AppViewModel.disconnect` → `ble.disconnect`). */
@@ -75,7 +70,7 @@ class SourceCoordinator(
     /** Push a strap's battery percent into the live state (e.g. `ble::publishExternalBattery`), so a
      *  generic strap / FTMS machine surfaces its charge where the WHOOP strap battery does. Default no-op
      *  keeps existing call sites + JVM tests compiling unchanged. */
-    private val batterySink: (Int) -> Unit = {},
+    @Suppress("UNUSED_PARAMETER") batterySink: (Int) -> Unit = {},
     /** Push the latest instantaneous speed/cadence/power from a connected standard fitness sensor
      *  (RSC/CSC/CPS), read ADDITIVELY alongside HR by [StandardHrSource], into the live state the in-workout
      *  UI observes (wired at the composition root to `ble::publishExternalSensorMetrics`). PURE ADDITIVE — it
@@ -98,8 +93,12 @@ class SourceCoordinator(
     },
     private val gattConnections: GattConnectQueue? = null,
     private val setWhoopFocused: (Boolean) -> Unit = {},
+    private val whoopQueueOwner: Any? = null,
+    private val whoopState: StateFlow<LiveState> = MutableStateFlow(LiveState()),
+    private val releaseWhoop: () -> Unit = stopWhoop,
     initialWhoopId: String? = null,
-    private val sourceOverride: ((String, PairedDeviceRow?) -> LiveHrSource)? = null,
+    private val startRegisteredWhoop: ((PairedDeviceRow) -> Unit)? = null,
+    private val sourceOverride: ((String, PairedDeviceRow?, (Boolean) -> Unit) -> LiveHrSource)? = null,
 ) {
 
     /** The single success-only active-id publication for UI and internal identity-adoption consumers. */
@@ -142,21 +141,62 @@ class SourceCoordinator(
     private val _ouraLinkPhase = MutableStateFlow(OuraLiveSource.LinkPhase.DISCONNECTED)
     val ouraLinkPhase: StateFlow<OuraLiveSource.LinkPhase> = _ouraLinkPhase.asStateFlow()
 
-    /** Collects the active Oura source's adoptPhase / needsPairing into the mirrors above; cancelled and
-     *  nulled on teardown so a forgotten ring never leaks a stale outcome. */
-    private var ouraStateJob: kotlinx.coroutines.Job? = null
-
-    private var activeSource: LiveHrSource? = null // legacy exclusive source
-    private var activeStrapId: String? = null
-    private data class Wearable(val kind: String, val driver: LiveHrSource, val route: DeviceSampleRoute)
+    private data class Wearable(val row: PairedDeviceRow, val driver: LiveHrSource, val route: DeviceSampleRoute)
     private val wearables = mutableMapOf<String, Wearable>()
+    private val queueOwners = MutableStateFlow<Map<String, Any>>(emptyMap())
+    private data class RingReadout(
+        val phase: OuraLiveSource.LinkPhase = OuraLiveSource.LinkPhase.DISCONNECTED,
+        val adopt: OuraLiveSource.AdoptPhase = OuraLiveSource.AdoptPhase.Idle,
+        val pairing: String? = null,
+        val wear: OuraWearState? = null,
+        val battery: Int? = null,
+    )
+    private val rings = mutableMapOf<String, RingReadout>()
+    private val ringJobs = mutableMapOf<String, kotlinx.coroutines.Job>()
+    private val metrics = mutableMapOf<String, StandardHrSource.SensorMetrics>()
     private data class WearableReadout(val session: Any, val state: LiveState = LiveState())
     private val wearableReadouts = MutableStateFlow<Map<String, WearableReadout>>(emptyMap())
-    val wearableLive = kotlinx.coroutines.flow.combine(activeDeviceId, wearableReadouts) { id, readouts ->
-        readouts[id]?.state
+
+    fun liveForDevice(id: String): LiveState = when (id) {
+        activeWhoopId -> whoopState.value
+        else -> wearableReadouts.value[id]?.state ?: LiveState()
     }
 
-    fun focusedWearableLive(): LiveState? = wearableReadouts.value[activeDeviceId.value]?.state
+    data class DeviceLink(val connected: Boolean = false, val note: String? = null,
+        val batteryPct: Double? = null, val ownsWhoop: Boolean = false)
+    private val queueStates = gattConnections?.states ?: MutableStateFlow(emptyMap())
+    data class FocusedLive(val state: LiveState = LiveState(), val ownsWhoop: Boolean = false)
+    val focusedLive = kotlinx.coroutines.flow.combine(activeDeviceId, wearableReadouts, queueOwners,
+        queueStates, whoopState) { id, readouts, owners, queue, whoop ->
+        val owner = owners[id]
+        val isWhoop = owner != null && owner === whoopQueueOwner
+        val state = if (isWhoop) whoop else readouts[id]?.state ?: LiveState()
+        FocusedLive(state.copy(statusNote = queue[owner]?.label ?: state.statusNote), isWhoop)
+    }
+    val deviceLinks = kotlinx.coroutines.flow.combine(wearableReadouts, queueOwners,
+        queueStates, whoopState) { readouts, owners, queue, whoop ->
+        readouts.mapValues { (_, value) -> DeviceLink(value.state.connected, value.state.statusNote) } +
+            owners.mapValues { (id, owner) ->
+                val state = if (owner === whoopQueueOwner) whoop else readouts[id]?.state
+                DeviceLink(state?.connected == true, queue[owner]?.label ?: state?.statusNote,
+                    state?.batteryPct, owner === whoopQueueOwner)
+            }
+    }
+
+    private val _hrSamples = kotlinx.coroutines.flow.MutableSharedFlow<Pair<String, Int>>(extraBufferCapacity = 64)
+    internal val hrSamples = _hrSamples.asSharedFlow()
+
+    fun workoutDeviceId(): String {
+        val readouts = wearableReadouts.value
+        val candidates = wearables.values.sortedWith(compareBy({ it.row.addedAt }, { it.row.id }))
+        return activeWhoopId?.takeIf { whoopState.value.connected }
+            ?: candidates.firstOrNull { readouts[it.row.id]?.state?.heartRate != null }?.row?.id
+            ?: activeWhoopId
+            ?: candidates.firstOrNull()?.row?.id
+            ?: WhoopBleClient.DEFAULT_DEVICE_ID
+    }
+
+    internal fun hasWhoopOwner(): Boolean = activeWhoopId != null
 
     private fun updateReadout(id: String, session: Any, change: (LiveState) -> LiveState) {
         wearableReadouts.update { values ->
@@ -166,12 +206,13 @@ class SourceCoordinator(
         }
     }
 
-    /** The WHOOP registry id we last pointed the connection at, so a WHOOP→WHOOP switch is detected and a
-     *  repeat activation of the SAME WHOOP is a no-op. null until the first WHOOP activation. (MW-3) */
+    // The legacy WHOOP engine is one physical transport. Its owner stays sticky across focus changes.
     @Volatile private var activeWhoopId: String? = initialWhoopId
-    /** True once we've transitioned onto a generic strap. While false (the default / WHOOP-active state)
-     *  switching to WHOOP is a pure no-op — we never issue a redundant WHOOP (re)scan. */
-    private var onStrap = false
+    private val initialWhoopIdIsRegistered = initialWhoopId != null
+    private var hasReconciledWhoop = initialWhoopIdIsRegistered
+    private var initialReconcile = true
+    // Late history writes/ACKs still belong to this physical WHOOP after its link closes.
+    private var retiredWhoop: Pair<String, String>? = null
     /** The address of the strap the WHOOP link is CURRENTLY connected to, learned from
      *  [connectedPeripheralChanged]. Lets a WHOOP→WHOOP make-active adopt IN PLACE when the newly-activated
      *  row is the same physical strap (#74 keep): a stop/start churn there would drop the live link and
@@ -195,8 +236,8 @@ class SourceCoordinator(
         try {
             val id = registry.activeDeviceId() ?: run {
                 val rows = registry.all()
-                rows.firstOrNull { it.id == activeWhoopId && isWhoop(it) && it.status != DeviceStatus.archived.name }?.id
-                    ?: preferredWhoopRow(rows)?.id ?: WhoopBleClient.DEFAULT_DEVICE_ID
+                rows.firstOrNull { it.id == activeWhoopId && enabled(it) }?.id
+                    ?: preferredWhoopRow(rows)?.id ?: rows.firstOrNull(::enabled)?.id ?: WhoopBleClient.DEFAULT_DEVICE_ID
             }
             reconcileAndPublish(id)
         } catch (e: CancellationException) {
@@ -205,6 +246,11 @@ class SourceCoordinator(
             straplog("SourceCoordinator: could not read device registry (${e.javaClass.simpleName})")
             false
         }
+    }
+
+    /** Rebuild just this source after an explicit pairing wizard supplies new credentials/consent. */
+    suspend fun refreshPairing(id: String) = reconcileLock.withLock {
+        stopWearable(id)
     }
 
     /** Reconcile links after a focus change. Existing members stay connected. */
@@ -221,7 +267,12 @@ class SourceCoordinator(
         reconcileLock.withLock { reconcileAndPublish(id) }
 
     private suspend fun reconcileAndPublish(id: String): Boolean = reconcile(id).also { success ->
-        if (success) _activeDeviceId.value = id
+        if (success) {
+            _activeDeviceId.value = id
+            publishFocusedRing()
+            _sensorMetrics.value = metrics[id] ?: StandardHrSource.SensorMetrics()
+            setWhoopFocused(id == activeWhoopId)
+        }
     }
 
     /** Stamp the row belonging to the strap that just DISCONNECTED, resolved by the identity it adopted
@@ -272,18 +323,9 @@ class SourceCoordinator(
             return
         }
         scope.launch {
-            val selectedId = registry.activeDeviceId() ?: return@launch
             val devices = registry.all()
-            val selected = devices.firstOrNull { it.id == selectedId }
-            val activeId = if (selected?.let(::isConcurrent) == true) {
-                // The WHOOP client also resolves by actual address. Use the same preference here
-                // rather than adopting a WHOOP address onto the focused ring/headband.
-                devices.firstOrNull { isWhoop(it) && it.status != DeviceStatus.archived.name &&
-                    it.peripheralId.equals(address, ignoreCase = true) }?.id
-                    ?: activeWhoopId ?: preferredWhoopRow(devices)?.id ?: return@launch
-            } else selectedId
-            val row = devices.firstOrNull { it.id == activeId && it.status != DeviceStatus.archived.name }
-            if (!isWhoop(activeId, devices) || row == null) return@launch
+            val activeId = activeWhoopId ?: registry.activeDeviceId() ?: return@launch
+            val row = devices.firstOrNull { it.id == activeId && enabled(it) && isWhoop(it) } ?: return@launch
 
             val existing = row.peripheralId
             when {
@@ -309,186 +351,129 @@ class SourceCoordinator(
 
     private suspend fun reconcile(id: String): Boolean = try {
         val devices = registry.all()
-        val selected = devices.firstOrNull { it.id == id && it.status != DeviceStatus.archived.name }
-        val focusedWhoop = selected?.let(::isWhoop) ?: true
-        val legacy = !focusedWhoop && selected?.let(::isConcurrent) != true
-        if (legacy) {
-            // Build before dropping the existing links: a failed factory needn't interrupt anyone.
-            if (activeStrapId != id) switchToStrap(id, devices)
-            wearables.keys.toList().forEach(::stopWearable)
-            wearableReadouts.value = emptyMap()
-            setWhoopFocused(false)
-            true
-        } else {
-            if (focusedWhoop) {
-                switchToWhoop(id, devices)
-            } else if (onStrap) {
-                switchToWhoop(preferredWhoopRow(devices)?.id ?: WhoopBleClient.DEFAULT_DEVICE_ID, devices)
-            }
-            // On a cold start with ring/headband focus, the existing WHOOP launch auto-reconnect
-            // owns the remembered strap just as it does when WHOOP is focused.
-            setWhoopFocused(focusedWhoop)
-            reconcileWearables(id, devices)
+        val whoops = devices.filter { enabled(it) && isWhoopTransport(it) }
+        val registered = devices.firstOrNull { it.id == activeWhoopId }
+        if (registered == null || !enabled(registered)) {
+            val prior = wearables[activeWhoopId]?.row
+            val address = connectedWhoopAddress ?: registered?.peripheralId ?: prior?.peripheralId
+            if (prior != null && !address.isNullOrBlank()) retiredWhoop = prior.id to address
         }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        log("SourceCoordinator: activation failed (${e.javaClass.simpleName})")
-        straplog("SourceCoordinator: activation failed (${e.javaClass.simpleName}); try reconnecting.")
-        false
-    }
-
-    private fun reconcileWearables(focusedId: String, devices: List<PairedDeviceRow>): Boolean {
-        val eligible = devices.filter { isConcurrent(it) && it.status != DeviceStatus.archived.name }
-        // Keep the current member of each kind until the user selects another or removes it.
-        // Never opportunistically scan/connect an unaddressed background registry entry.
-        val wanted = eligible.groupBy { it.sourceKind }.values.mapNotNull { sameKind ->
-            sameKind.firstOrNull { it.id == focusedId }
-                ?: sameKind.firstOrNull { it.id in wearables }
-                ?: sameKind.filter { !it.peripheralId.isNullOrBlank() }.maxByOrNull { it.lastSeenAt }
+        val eligible = whoops.filter { row ->
+            retiredWhoop?.let { (ownerId, address) ->
+                row.peripheralId.equals(address, true) || (row.id == ownerId && row.peripheralId.isNullOrBlank())
+            } ?: true
         }
+        val previous = activeWhoopId
+        val previousRow = eligible.firstOrNull { it.id == previous }
+        val owner = previousRow?.takeIf { !it.peripheralId.isNullOrBlank() || connectedWhoopAddress != null ||
+            eligible.none { other -> !other.peripheralId.isNullOrBlank() } }
+            ?: eligible.firstOrNull { connectedWhoopAddress != null && it.peripheralId.equals(connectedWhoopAddress, true) }
+            ?: eligible.firstOrNull { !hasReconciledWhoop && it.id == id }
+            ?: preferredWhoopRow(eligible)
+        val inPlace = previous != null && owner != null && previous != owner.id &&
+            connectedWhoopAddress != null && owner.peripheralId.equals(connectedWhoopAddress, true)
+        if (inPlace) wearables.remove(previous)
+        val wanted = devices.filter { enabled(it) && isLive(it) &&
+            (!isWhoop(it) || it.id == owner?.id) }
         val wantedIds = wanted.mapTo(mutableSetOf()) { it.id }
         wearables.keys.filterNot { it in wantedIds }.forEach(::stopWearable)
+        activeWhoopId = owner?.id
+        for (row in whoops) {
+            if (row.id == owner?.id) continue
+            val note = if (owner == null && retiredWhoop != null) "Waiting: restart NOOP to use this WHOOP"
+                else "Waiting: NOOP currently supports one WHOOP link"
+            wearableReadouts.update { it + (row.id to WearableReadout(Any(), LiveState(statusNote = note))) }
+        }
         var focusedSucceeded = true
         for (row in wanted) {
-            if (row.id in wearables) continue
+            val existing = wearables[row.id]
+            if (existing != null && existing.row.sourceKind == row.sourceKind &&
+                (isWhoop(row) || row.sourceKind == SourceKind.oura.name || existing.row.peripheralId.equals(row.peripheralId, true))) continue
+            if (existing != null) stopWearable(row.id)
             val session = Any()
-            wearableReadouts.update { it + (row.id to WearableReadout(session)) }
             val route = DeviceSampleRoute(row.id)
-            var source: LiveHrSource? = null
+            val isWhoop = isWhoop(row)
+            if (!isWhoop) wearableReadouts.update { it + (row.id to WearableReadout(session)) }
+            else wearableReadouts.update { it - row.id }
             try {
-                source = makeSource(row.id, row, session, route)
-                startSource(source, row.peripheralId)
-                wearables[row.id] = Wearable(row.sourceKind, source, route)
+                val source = if (isWhoop) whoopSource(row,
+                    attachOnly = (initialReconcile && (previous == null || previous == row.id)) || inPlace, initial = initialReconcile) else makeSource(row.id, row, session, route)
+                wearables[row.id] = Wearable(row, source, route)
+                if (!isWhoop && row.peripheralId.isNullOrBlank()) {
+                    updateReadout(row.id, session) { LiveState(statusNote = "Pair again: device address is missing") }
+                } else startSource(source, row.peripheralId)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                runCatching { source?.stop() }
-                if (row.sourceKind == SourceKind.oura.name) clearOuraState()
-                updateReadout(row.id, session) { LiveState(statusNote = "Could not start this device.") }
+                stopWearable(row.id)
+                wearableReadouts.update { it + (row.id to WearableReadout(session,
+                    LiveState(statusNote = "Could not start this device"))) }
                 straplog("${row.sourceKind}: could not start (${e.javaClass.simpleName})")
-                if (row.id == focusedId) focusedSucceeded = false
+                if (row.id == id) focusedSucceeded = false
             }
         }
-        wearableReadouts.update { values -> values.filterKeys { it in wantedIds } }
-        return focusedSucceeded
+        initialReconcile = false
+        hasReconciledWhoop = hasReconciledWhoop || owner != null
+        queueOwners.value = wearables.mapValues { (_, member) ->
+            if (isWhoop(member.row)) whoopQueueOwner ?: member.driver else member.driver
+        }
+        wearableReadouts.update { values -> values.filterKeys { it in wantedIds || whoops.any { row -> row.id == it } } }
+        focusedSucceeded
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        straplog("SourceCoordinator: reconciliation failed (${e.javaClass.simpleName})")
+        false
     }
 
+    private fun whoopSource(row: PairedDeviceRow, attachOnly: Boolean, initial: Boolean): LiveHrSource =
+        object : LiveHrSource {
+            override fun scan() = attach(null)
+            override fun connect(address: String) = attach(address)
+            private fun attach(address: String?) {
+                setWhoopPreferredAddress(address)
+                if (row.id != WhoopBleClient.DEFAULT_DEVICE_ID || !initial) setWhoopActiveDeviceId(row.id)
+                if (!attachOnly || (initial && initialWhoopIdIsRegistered && !address.isNullOrBlank())) {
+                    startRegisteredWhoop?.invoke(row) ?: startWhoop()
+                }
+            }
+            override fun stop() = releaseWhoop()
+        }
+
     private fun startSource(source: LiveHrSource, address: String?) {
-        if (!address.isNullOrEmpty()) source.connect(address) else source.scan()
+        if (!address.isNullOrBlank()) source.connect(address) else source.scan()
     }
 
     private fun stopWearable(id: String) {
         val wearable = wearables.remove(id) ?: return
         wearableReadouts.update { it - id }
+        ringJobs.remove(id)?.cancel()
+        rings.remove(id)
+        metrics.remove(id)
         runCatching { wearable.driver.stop() }.onFailure {
-            straplog("${wearable.kind}: could not stop (${it.javaClass.simpleName})")
-        }
-        if (wearable.kind == SourceKind.oura.name) clearOuraState()
-    }
-
-    /**
-     * Active device is a WHOOP ([id]). Three churn-guarded sub-cases, mirroring macOS
-     * `SourceCoordinator.switchToWhoop`:
-     *   • Already streaming this exact WHOOP with no strap in between → pure no-op (the dormant default;
-     *     the single-WHOOP launch lands here and touches nothing but the initial preferred-address).
-     *   • Coming back from a generic strap → stop that source, point WHOOP at this id, resume its scan.
-     *   • A DIFFERENT WHOOP → drop the current link, re-point (preferred address + deviceId), reconnect.
-     */
-    private fun switchToWhoop(id: String, devices: List<PairedDeviceRow>) {
-        // Already streaming this exact WHOOP with no strap in between → nothing to do.
-        if (!onStrap && activeWhoopId == id) return
-
-        val peripheralId = devices.firstOrNull { it.id == id && it.status != DeviceStatus.archived.name }?.peripheralId
-
-        when {
-            onStrap -> {
-                // Coming back from a generic strap / FTMS machine: tear that source down first, then resume.
-                tearDownNonWhoopSource()
-                activeStrapId = null
-                onStrap = false
-                pointWhoop(id, peripheralId)
-                startWhoop()
-            }
-            activeWhoopId == null -> {
-                // First WHOOP activation of the session (the normal launch path). Set the targeting so the
-                // existing WHOOP flow — kicked off elsewhere on launch — uses it. For the seeded "my-whoop"
-                // (peripheralId null, id "my-whoop") this is setWhoopPreferredAddress(null) and NO
-                // setActiveDeviceId / NO scan / NO disconnect: byte-for-byte today's behaviour.
-                pointWhoop(id, peripheralId)
-            }
-            peripheralId != null && peripheralId.equals(connectedWhoopAddress, ignoreCase = true) -> {
-                // WHOOP → the SAME physical strap (make-active on the row we're already connected to, e.g. the
-                // pick-same-strap Add flow): adopt IN PLACE. A stop/start churn here would drop the #74-kept
-                // live link and force a scan reconnect (wrong-family default + OS-bond status=133). Just
-                // re-point the targeting so samples land under this id; the connection is untouched.
-                pointWhoop(id, peripheralId)
-            }
-            else -> {
-                // WHOOP → a DIFFERENT WHOOP: drop the current link, re-point, and reconnect.
-                stopWhoop()
-                pointWhoop(id, peripheralId)
-                startWhoop()
-            }
+            straplog("${wearable.row.sourceKind}: could not stop (${it.javaClass.simpleName})")
         }
     }
 
-    /**
-     * Apply the WHOOP targeting for the now-active WHOOP [id]. Always sets the preferred address (null for
-     * the legacy "my-whoop" → connect to any WHOOP, unchanged). Re-points the sample deviceId ONLY for a
-     * non-legacy WHOOP — the seeded "my-whoop" keeps the bootstrap-set id, so the single-WHOOP path never
-     * calls setActiveDeviceId. Records [activeWhoopId] for future change detection. Mirrors macOS
-     * `pointWhoop`.
-     */
-    private fun pointWhoop(id: String, peripheralId: String?) {
-        setWhoopPreferredAddress(peripheralId)
-        if (id != WhoopBleClient.DEFAULT_DEVICE_ID || activeWhoopId != null) {
-            setWhoopActiveDeviceId(id)
-        }
-        activeWhoopId = id
-    }
-
-    /**
-     * Active device is a generic strap. Pause WHOOP (once, on the WHOOP→strap edge) and run the isolated
-     * [StandardHrSource] for this strap's deviceId. Re-running for the SAME id is a no-op.
-     */
-    private fun switchToStrap(id: String, devices: List<PairedDeviceRow>) {
-        if (activeStrapId == id) return
-        val row = devices.firstOrNull { it.id == id }
-        val source = makeSource(id, row)
-        try {
-            startSource(source, row?.peripheralId)
-        } catch (e: Exception) {
-            runCatching { source.stop() }
-            throw e
-        }
-        if (!onStrap) stopWhoop()
-        tearDownNonWhoopSource()
-        activeSource = source
-        activeStrapId = id
-        onStrap = true
-    }
-
-    /**
-     * Build the isolated [LiveHrSource] for a device from its registered `sourceKind` — the ONE place that
-     * maps a kind to a concrete driver. An FTMS gym machine runs the FtmsSource; an EXPERIMENTAL Huami
-     * device (Amazfit / Zepp / Mi Band) runs the HuamiHrSource; an EXPERIMENTAL Oura ring runs the
-     * OuraLiveSource; everything else is a generic HR strap on StandardHrSource. Adding a brand adds ONE arm
-     * here (plus a conforming source); nothing else in the coordinator changes. Returns the source WITHOUT
-     * connecting — the caller ([switchToStrap]) does the connect-by-address-else-scan bring-up. Mirrors
-     * macOS `SourceCoordinator.makeSource(for:)`.
-     */
+    /** Driver registration: lifecycle does not depend on the driver kind. */
     private fun makeSource(id: String, row: PairedDeviceRow?, session: Any = Any(),
         route: DeviceSampleRoute = DeviceSampleRoute(id)): LiveHrSource {
-        sourceOverride?.let { return it(id, row) }
+        sourceOverride?.let { return it(id, row) { linked -> setLink(id, session, linked) } }
         // Non-null in production (set at the composition root); only the JVM-test paths that never reach a
         // strap switch leave it null. Fail loudly rather than silently no-op if that invariant breaks.
         val ctx = requireNotNull(context) { "SourceCoordinator.context is required to run a strap source" }
         return when (row?.sourceKind) {
             SourceKind.ftms.name -> FtmsSource(
                 context = ctx,
-                liveSink = { hr -> liveSink(hr, emptyList()) },  // machine HR → the existing live recorder
-                onBattery = batterySink,                          // machine battery → the same live state
+                liveSink = { hr ->
+                    publishWearableHr(id, session, hr, emptyList())
+                    val batch = StreamBatch(hr = listOf(com.noop.data.HrRow(System.currentTimeMillis() / 1000, hr)), rr = emptyList())
+                    scope.launch { route.write { repository?.insert(batch, it) } }
+                },
+                readingSink = { r -> setMetrics(id, session, StandardHrSource.SensorMetrics(r.speedKmh, r.cadence, r.powerWatts)) },
+                onBattery = { pct -> updateReadout(id, session) { it.copy(batteryPct = pct.toDouble()) } },
+                onLink = { linked -> setLink(id, session, linked) },
+                gattConnections = gattConnections,
                 log = straplog,
             )
             SourceKind.huami.name -> {
@@ -496,12 +481,14 @@ class SourceCoordinator(
                 HuamiHrSource(
                     context = ctx,
                     deviceId = id,
-                    liveSink = { hr -> liveSink(hr, emptyList()) },   // Huami HR → the existing live recorder
+                    liveSink = { hr -> publishWearableHr(id, session, hr, emptyList()) },
                     persist = { batch: StreamBatch, deviceId: String ->
                         scope.launch { runCatching { repo.insert(batch, deviceId) } }
                     },
                     log = straplog,
-                    onBattery = batterySink,
+                    onBattery = { pct -> updateReadout(id, session) { it.copy(batteryPct = pct.toDouble()) } },
+                    onLink = { linked -> setLink(id, session, linked) },
+                    gattConnections = gattConnections,
                 )
             }
             SourceKind.oura.name -> makeOuraSource(id, ctx, row, session, route)
@@ -524,7 +511,7 @@ class SourceCoordinator(
                 StandardHrSource(
                     context = ctx,
                     deviceId = id,
-                    liveSink = liveSink,
+                    liveSink = { hr, rr -> publishWearableHr(id, session, hr, rr) },
                     // Hand the OUTCOME back. This was `runCatching { ... }` with no onFailure while the
                     // source had already cleared its buffer, so a rejected batch vanished with the
                     // surrounding log still reading like a healthy stream.
@@ -532,12 +519,13 @@ class SourceCoordinator(
                         scope.launch { done(runCatching { repo.insert(batch, deviceId) }) }
                     },
                     log = straplog,   // generic-HR lifecycle → the SAME exported strap log (issue #421)
-                    onBattery = batterySink,  // strap battery → the same live state the WHOOP strap battery uses
+                    onBattery = { pct -> updateReadout(id, session) { it.copy(batteryPct = pct.toDouble()) } },
+                    onLink = { linked -> setLink(id, session, linked) },
+                    gattConnections = gattConnections,  // strap battery → the same live state the WHOOP strap battery uses
                     sensorSink = { metrics ->
                         // Additive speed/cadence/power → the coordinator's own flow the in-workout UI observes,
                         // AND the optionally-injected sink (default no-op). Never HR / R-R / scoring.
-                        _sensorMetrics.value = metrics
-                        sensorSink(metrics)
+                        setMetrics(id, session, metrics)
                     },
                     // #polar-debug: read the toggle live at connect so a Polar strap logs its identified
                     // model (default off; the Test Centre only exposes the toggle when a Polar strap is paired).
@@ -575,11 +563,29 @@ class SourceCoordinator(
 
     /**
      * Build the EXPERIMENTAL Oura ring source (gen3 / gen4 / gen5) for [id]. Also wires the adopt-outcome
-     * mirror ([ouraStateJob]) and consumes the one-shot adopt consent — side effects the coordinator owns,
+     * mirror and consumes the one-shot adopt consent — side effects the coordinator owns,
      * so they live here rather than in the plain FTMS / Huami / Standard arms of [makeSource]. Mirrors the
      * Oura branch of macOS `makeOuraSource`.
      */
+    private fun setLink(id: String, token: Any, linked: Boolean) {
+        val pairing = rings[id]?.pairing
+        updateReadout(id, token) {
+            if (linked) it.copy(connected = true, statusNote = pairing)
+            else LiveState(statusNote = pairing ?: "Disconnected · retrying")
+        }
+    }
+
+    private fun setMetrics(id: String, token: Any, reading: StandardHrSource.SensorMetrics) {
+        if (wearableReadouts.value[id]?.session !== token) return
+        metrics[id] = reading
+        if (id == activeDeviceId.value) {
+            _sensorMetrics.value = reading
+            sensorSink(reading)
+        }
+    }
+
     private fun publishWearableHr(id: String, session: Any, hr: Int, rr: List<Int>) {
+        if (hr in 30..220 && wearableReadouts.value[id]?.session === session) _hrSamples.tryEmit(id to hr)
         updateReadout(id, session) { state ->
             val next = if (rr.isEmpty()) state else state.withRRIntervals(rr)
             if (hr in 30..220) next.copy(heartRate = hr, connected = true, streamingLiveHR = true)
@@ -694,24 +700,23 @@ class SourceCoordinator(
             source.setAdoptIntent(true)
             straplog("Oura: adopt consent granted - this session may install NOOP's key")
         }
-        // Mirror this source's live adopt outcome + honest needs-pairing message so the wizard can leave its
-        // Adopting step on a confirmed streaming (success) or an honest Failed. Reset on teardown.
-        ouraStateJob?.cancel()
-        ouraStateJob = scope.launch {
-            launch { source.adoptPhase.collect { _ouraAdoptPhase.value = it } }
-            launch { source.needsPairing.collect { _ouraNeedsPairing.value = it } }
-            launch { source.ouraWearState.collect { _ouraWearState.value = it } }
-            launch { source.batteryPct.collect { _ouraBatteryPct.value = it } }   // #2075
-            launch {
-                source.linkPhase.collect { phase ->
-                    _ouraLinkPhase.value = phase
-                    if (phase == OuraLiveSource.LinkPhase.DISCONNECTED || phase == OuraLiveSource.LinkPhase.CONNECTING) {
-                        updateReadout(id, token) { LiveState() }
-                    } else {
-                        updateReadout(id, token) { it.copy(connected = true) }
-                    }
-                }
+        ringJobs[id] = scope.launch {
+            fun update(change: (RingReadout) -> RingReadout) {
+                if (wearableReadouts.value[id]?.session !== token) return
+                rings[id] = change(rings[id] ?: RingReadout())
+                if (activeDeviceId.value == id) publishFocusedRing()
             }
+            launch { source.adoptPhase.collect { value -> update { it.copy(adopt = value) } } }
+            launch { source.needsPairing.collect { value ->
+                update { it.copy(pairing = value) }
+                if (value != null) updateReadout(id, token) { it.copy(statusNote = value) }
+            } }
+            launch { source.ouraWearState.collect { value -> update { it.copy(wear = value) } } }
+            launch { source.batteryPct.collect { value -> update { it.copy(battery = value) } } }
+            launch { source.linkPhase.collect { phase ->
+                update { it.copy(phase = phase) }
+                setLink(id, token, phase != OuraLiveSource.LinkPhase.DISCONNECTED && phase != OuraLiveSource.LinkPhase.CONNECTING)
+            } }
         }
         return source
     }
@@ -761,43 +766,40 @@ class SourceCoordinator(
         if (currentId == serialId) return
         scope.launch {
             reconcileLock.withLock {
-                if (registry.activeDeviceId() != currentId) return@withLock
+                val focus = registry.activeDeviceId()
+                if (focus != currentId && currentId !in wearables) return@withLock
                 val route = wearables[currentId]?.route
                 val migrate = suspend { registry.adoptSerialIdentity(currentId, serialId) }
                 if ((route?.adopt(serialId, migrate) ?: migrate())) {
                     migrateOuraInstallKey(currentId, serialId)
                     straplog("Oura: adopted stable serial identity (#771)")
-                    registry.setActive(serialId)
-                    reconcileAndPublish(serialId)
+                    if (focus == currentId) registry.setActive(serialId)
+                    reconcileAndPublish(if (focus == currentId) serialId else focus ?: serialId)
                 }
             }
         }
     }
 
-    /** Stop the legacy exclusive source and clear its metrics. */
-    private fun tearDownNonWhoopSource() {
-        activeSource?.stop()
-        activeSource = null
-        _sensorMetrics.value = StandardHrSource.SensorMetrics()
-    }
-
-    private fun clearOuraState() {
-        // Stop mirroring the (now torn-down) Oura source and clear the mirrors so a stale adopt outcome /
-        // needs-pairing message never outlives the source or drives a later wizard transition.
-        ouraStateJob?.cancel(); ouraStateJob = null
-        _ouraAdoptPhase.value = OuraLiveSource.AdoptPhase.Idle
-        _ouraNeedsPairing.value = null
-        _ouraWearState.value = null   // #628: no live Oura source -> no wear badge
-        _ouraBatteryPct.value = null  // #2075: nor a stale ring charge
-        _ouraLinkPhase.value = OuraLiveSource.LinkPhase.DISCONNECTED   // #2305
+    private fun publishFocusedRing() {
+        val state = rings[activeDeviceId.value] ?: RingReadout()
+        _ouraAdoptPhase.value = state.adopt
+        _ouraNeedsPairing.value = state.pairing
+        _ouraWearState.value = state.wear
+        _ouraBatteryPct.value = state.battery
+        _ouraLinkPhase.value = state.phase
     }
 
     companion object {
-        internal fun isConcurrent(row: PairedDeviceRow): Boolean =
-            row.sourceKind == SourceKind.oura.name || row.sourceKind == SourceKind.muse.name
+        internal fun enabled(row: PairedDeviceRow): Boolean =
+            row.status != DeviceStatus.archived.name && row.status != DeviceStatus.disabled.name
+        private val liveKinds = setOf(SourceKind.liveBLE, SourceKind.historyBLE, SourceKind.ftms,
+            SourceKind.huami, SourceKind.oura, SourceKind.muse).map { it.name }.toSet()
+        internal fun isLive(row: PairedDeviceRow): Boolean = row.sourceKind in liveKinds
+
+        internal fun isWhoopTransport(row: PairedDeviceRow): Boolean = isWhoop(row) && isLive(row)
 
         internal fun preferredWhoopRow(devices: List<PairedDeviceRow>): PairedDeviceRow? =
-            devices.filter { isWhoop(it) && it.status != DeviceStatus.archived.name }
+            devices.filter { isWhoopTransport(it) && enabled(it) }
                 .maxWithOrNull(compareBy<PairedDeviceRow> { it.peripheralId != null }.thenBy { it.lastSeenAt })
 
         /**

@@ -84,10 +84,13 @@ object StressWidgetRefresh {
         deviceId: String,
         nowMs: Long,
         zone: ZoneId,
+        singleDevice: Boolean = false,
     ): String {
         val nowSeconds = nowMs / 1000L
         val window = stressLocalDayWindowContaining(nowSeconds, zone)
-        return repo.hrUnionFingerprint(deviceId, window.fromEpochSecond, nowSeconds) +
+        val fingerprint = if (singleDevice) "$deviceId:${repo.hrFingerprintWindow(deviceId, window.fromEpochSecond, nowSeconds)}"
+            else repo.hrUnionFingerprint(deviceId, window.fromEpochSecond, nowSeconds)
+        return fingerprint +
             "|day=${window.day.toEpochDay()}"
     }
 
@@ -150,10 +153,10 @@ class StressWidgetRefreshWorker(
         // the user this feature exists for, so that pass is pure waste in the common case. Two indexed
         // queries per source id answer it instead. An empty stored fingerprint means "no idea" and
         // admits the pass.
-        val deviceId = app.activeDeviceId
+        val deviceId = app.widgetHrOwner(nowMs / 1000L)
         val fingerprint = runCatching {
             StressWidgetRefresh.storedFingerprint(
-                app.repository, deviceId, nowMs, ZoneId.systemDefault(),
+                app.repository, deviceId, nowMs, ZoneId.systemDefault(), singleDevice = true,
             )
         }.getOrNull()
         if (fingerprint != null && fingerprint == WidgetSnapshotStore.lastStressFingerprint(applicationContext)) {
@@ -162,7 +165,7 @@ class StressWidgetRefreshWorker(
             WidgetSnapshotStore.noteStressScored(applicationContext, nowMs)
             return Result.success()
         }
-        val curve = StressWidgetProducer.todayCurve(app.repository, deviceId)
+        val curve = StressWidgetProducer.todayCurve(app.repository, deviceId, singleDevice = true)
             ?: return Result.success()
         WidgetSnapshotStore.noteStressScored(applicationContext, nowMs)
         if (fingerprint != null) WidgetSnapshotStore.noteStressFingerprint(applicationContext, fingerprint)

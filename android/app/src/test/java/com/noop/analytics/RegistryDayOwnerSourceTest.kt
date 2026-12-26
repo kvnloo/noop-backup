@@ -181,6 +181,22 @@ class RegistryDayOwnerSourceTest {
     }
 
     @Test
+    fun twoLiveHrStrapsChooseOneStableOwnerRegardlessOfFocus() = runBlocking {
+        val dao = FakeDao().apply {
+            devices["polar-b"] = device("polar-b", "Polar", SourceKind.liveBLE, DeviceStatus.active)
+            devices["polar-a"] = device("polar-a", "Polar", SourceKind.liveBLE, DeviceStatus.paired).copy(addedAt = 1)
+            devices["polar-b"] = devices.getValue("polar-b").copy(addedAt = 2)
+        }
+        val src = RegistryDayOwnerSource(registry(dao))
+        val day = "2026-06-15"
+        val both = mapOf("polar-b" to true, "polar-a" to true)
+        assertEquals("polar-a", resolveWith(src, day, both))
+        dao.demoteActive(); dao.promote("polar-a", 123)
+        assertEquals("polar-a", resolveWith(src, day, both))
+        assertEquals("polar-b", resolveWith(src, day, mapOf("polar-b" to true)))
+    }
+
+    @Test
     fun importFillsTheDayWhenTheStrapHasNoData() = runBlocking {
         val dao = FakeDao().apply {
             devices["my-whoop"] = device("my-whoop", "WHOOP", SourceKind.liveBLE, DeviceStatus.active)

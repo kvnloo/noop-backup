@@ -4149,8 +4149,8 @@ class WhoopBleClient(
      * so the scan starts clean. Decision extracted as the pure [shouldKeepLiveConnectionForPresentScan].
      * Kotlin twin of macOS `BLEManager.prepareForPresentScan`.
      */
-    fun prepareForPresentScan(model: WhoopModel) {
-        if (shouldKeepLiveConnectionForPresentScan(_state.value.connected, selectedModel, model)) {
+    fun prepareForPresentScan(@Suppress("UNUSED_PARAMETER") model: WhoopModel) {
+        if (gatt != null || _state.value.connected) {
             log("Add-a-WHOOP scan: keeping the live ${selectedModel.displayName} connection (#74) - presenting nearby straps without dropping it")
             return
         }
@@ -4173,7 +4173,7 @@ class WhoopBleClient(
         // #1635: a forgotten strap re-added later deserves a fresh tree dump — its firmware may have
         // changed in between, and that is exactly when a new characteristic would appear.
         gattTreeDumpedFor = null
-        handler.post {
+        val release = Runnable {
             // Captured before the clearing below nulls `lastDevice`, which `lastDeviceAddress` reads through.
             val releasedAddress = lastDeviceAddress
             intentionalDisconnect = true     // defuse the disconnect→3s-reconnect loop's guard
@@ -4205,7 +4205,8 @@ class WhoopBleClient(
             // Drop the live BLE link so the strap is free to enter pairing mode. disconnect() can throw on a
             // dead binder; tear down directly if so (the #314 path).
             try {
-                gatt?.disconnect()           // onConnectionStateChange(DISCONNECTED) does the teardown + close
+                gatt?.disconnect()
+                if (gatt != null) handleDisconnect(BluetoothGatt.GATT_SUCCESS)
             } catch (t: Throwable) {
                 log("releaseStrap: gatt.disconnect() threw ${t.javaClass.simpleName}; tearing down directly")
                 teardownAfterGattFailure()
@@ -4214,6 +4215,7 @@ class WhoopBleClient(
             log("Device removed — released the strap: stopped auto-reconnect, dropped the link, cleared " +
                 "targeting. Put it in pairing mode (blue LEDs) to re-pair if you want it back. (#520)")
         }
+        if (Looper.myLooper() == handler.looper) release.run() else handler.post(release)
     }
 
     /**
@@ -4272,32 +4274,11 @@ class WhoopBleClient(
     /** The one gate every WHOOP scan/connect entry point passes through (#1881). Swift twin: `BLEManager`. */
     private fun whoopConnectAllowed(reason: String): Boolean {
         if (whoopIsActiveDevice) return true
-        // The flag is a CACHE of a registry fact, and the registry is the authority. Re-validate so the
-        // gate can never latch: it is set from the coordinator's stop/start closures and seeded at
-        // startup, and if those ever disagree a stale `false` would stop the strap connecting for the
-        // whole session.
-        //
-        // Asynchronously, unlike the Swift twin's inline read: the Room registry is `suspend` and this
-        // runs on the BLE handler thread, where `runBlocking` would be a worse bug than the one it fixes.
-        // So the re-validation lands for the NEXT attempt rather than this one — which is enough, because
-        // every caller here retries (the family rotation, the reconnect backoff, the radio-on re-arm).
-        revalidateWhoopIsActive()
         if (lastBlockedConnectReason != reason) {
             lastBlockedConnectReason = reason
-            log("Not connecting the WHOOP ($reason): a different device is active (#1881)")
+            log("Not connecting the WHOOP ($reason): no enabled WHOOP transport owner")
         }
         return false
-    }
-
-    /** Re-read whether a WHOOP is active and un-block the gate if it is. See [whoopConnectAllowed]. */
-    private fun revalidateWhoopIsActive() {
-        val registry = (context.applicationContext as? com.noop.NoopApplication)?.deviceRegistry ?: return
-        ioScope.launch {
-            val activeId = runCatching { registry.activeDeviceId() }.getOrNull() ?: return@launch
-            val rows = runCatching { registry.all() }.getOrNull() ?: return@launch
-            val row = rows.firstOrNull { it.id == activeId }
-            if (row == null || SourceIdentity.isWhoop(row) || SourceCoordinator.isConcurrent(row)) setWhoopIsActiveDevice(true)
-        }
     }
 
     /**
@@ -4326,7 +4307,9 @@ class WhoopBleClient(
         val registry = (context.applicationContext as? com.noop.NoopApplication)?.deviceRegistry ?: return
         ioScope.launch {
             val rows = runCatching { registry.all() }.getOrNull() ?: return@launch
-            val resolved = SourceIdentity.resolve(addr, rows, deviceId) ?: return@launch
+            if (!lastDeviceAddress.equals(addr, true) || !whoopIsActiveDevice) return@launch
+            if (rows.any { it.id == deviceId && it.peripheralId.equals(addr, true) }) return@launch
+            val resolved = SourceIdentity.resolve(addr, rows.filter { SourceCoordinator.enabled(it) }, deviceId) ?: return@launch
             log("Attributing this link to $resolved — the strap that connected, not the active device (#1881)")
             setActiveDeviceId(resolved)
         }
@@ -4358,7 +4341,6 @@ class WhoopBleClient(
         handler.removeCallbacks(scanTimeoutRunnable)
         handler.removeCallbacks(scanFallbackRunnable)
         stopScan()
-        selectedModel = model
         scanningForList = true
         _discoveredWhoops.value = emptyList()   // fresh list each time the wizard opens the scan
         // Also list a WHOOP 5/MG the OS already holds connected, so the wizard can add a band that is not
@@ -4411,6 +4393,7 @@ class WhoopBleClient(
      */
     @SuppressLint("MissingPermission")
     fun reconnectToAddress(address: String, model: WhoopModel) {
+        if (!whoopConnectAllowed("saved-reconnect") || preferredAddress?.equals(address, ignoreCase = true) == false) return
         if (gatt != null || _state.value.connected) return
         val adp = adapter ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -7388,7 +7371,7 @@ class WhoopBleClient(
             if (gattConnections != null && gatt !== g) return
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
-                    gattConnections?.complete(this@WhoopBleClient, g)
+                    gattConnections?.connected(this@WhoopBleClient, g)
                     // Port of didConnect: mark connected, negotiate a larger ATT MTU, THEN discover.
                     handler.removeCallbacks(scanTimeoutRunnable)
                     // #2406: how long a passive wait had been outstanding, reported BEFORE
@@ -10746,7 +10729,7 @@ class WhoopBleClient(
      * Decode the buffered live frames and persist them. Snapshot+clear under the lock BEFORE the
      * suspend insert so concurrent ingests accumulate into the next batch (port of Collector.flush).
      */
-    private suspend fun flushLive() {
+    private suspend fun flushLive(sourceId: String = deviceId, family: DeviceFamily = connectedFamily) {
         val frames = synchronized(collectorLock) {
             if (liveBuffer.isEmpty()) return
             val snapshot = ArrayList(liveBuffer)
@@ -10774,7 +10757,7 @@ class WhoopBleClient(
             .mapNotNull { (it.parsed["timestamp"] as? Number)?.toInt() }
             .maxOrNull() ?: now
         val streams: Streams = extractStreams(parsed, deviceClockRef = newestRealtimeTs,
-            wallClockRef = now, family = connectedFamily)
+            wallClockRef = now, family = family)
         val batch = StreamPersistence.toBatch(streams)
         // #1118: the SECOND live transport. The standard 0x2A37 path above stamps a beat at the second
         // it arrived; this one stamps it from the strap's own record clock. The same beat reaching both
@@ -10789,11 +10772,11 @@ class WhoopBleClient(
         }
         if (!batch.isEmpty) {
             try {
-                addBankedLive(repository.insert(batch, deviceId))
+                addBankedLive(repository.insert(batch, sourceId))
                 liveInsertFailuresRealtime.set(0)
             } catch (t: Throwable) {
                 // Re-buffer at the front so these frames retry on the next cadence (port of Collector).
-                synchronized(collectorLock) { liveBuffer.addAll(0, frames) }
+                synchronized(collectorLock) { if (sourceId == deviceId) liveBuffer.addAll(0, frames) }
                 // The #1118 SECOND transport, silent for the same reason the standard path was: the
                 // census above reports what was OFFERED, so a store rejecting everything still reads
                 // like a healthy stream.
@@ -10855,7 +10838,7 @@ class WhoopBleClient(
     }
 
     /** Persist the buffered standard HR/RR. Re-buffers on failure. Port of `Collector.flushStandardHR`. */
-    private suspend fun flushStandardHr() {
+    private suspend fun flushStandardHr(sourceId: String = deviceId) {
         val (hr, rr, contact) = synchronized(collectorLock) {
             if (stdHr.isEmpty() && stdRr.isEmpty() && stdContact.isEmpty()) return
             val h = ArrayList(stdHr); val r = ArrayList(stdRr)
@@ -10878,10 +10861,10 @@ class WhoopBleClient(
             }
         }
         try {
-            addBankedLive(repository.insert(StreamBatch(hr = hr, rr = rr, events = contact), deviceId))
+            addBankedLive(repository.insert(StreamBatch(hr = hr, rr = rr, events = contact), sourceId))
             liveInsertFailuresStd.set(0)
         } catch (t: Throwable) {
-            synchronized(collectorLock) {
+            if (sourceId == deviceId) synchronized(collectorLock) {
                 stdHr.addAll(0, hr); stdRr.addAll(0, rr); stdContact.addAll(0, contact)
             }
             // Swallowing this made the instrumentation above read like success: a store failing every
@@ -11980,7 +11963,14 @@ class WhoopBleClient(
 
         // Persist anything buffered before tearing down (port of the collector.flush() +
         // flushStandardHR() calls in didDisconnectPeripheral). Runs on the IO scope.
-        ioScope.launch { flushLive(); flushStandardHr() }
+        val endingSourceId = deviceId
+        val endingFamily = connectedFamily
+        ioScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            flushStandardHr(endingSourceId)
+        }
+        ioScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            flushLive(endingSourceId, endingFamily)
+        }
 
         // Reset all per-connection state and clear UI flags (incl. the syncing pill — a dropped link
         // mid-offload must not leave "Syncing strap history…" stuck on, #77). clearedBiometrics() also

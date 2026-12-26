@@ -8,6 +8,7 @@ import com.noop.data.PairedDeviceRow
 import com.noop.data.SourceKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -214,13 +215,20 @@ class SourceCoordinatorAdoptionTest {
     private class WearablesHarness(private val failingId: String? = null) {
         val dao = FakeRegistryDao()
         val events = mutableListOf<String>()
+        val whoopLink = kotlinx.coroutines.flow.MutableStateFlow(LiveState())
+        val linkCallbacks = mutableMapOf<String, (Boolean) -> Unit>()
+        var whoopTargets = 0
         val coordinator = SourceCoordinator(
             context = null, registry = DeviceRegistry(dao, object : DeviceRegistry.Transactor {
                 override suspend fun <R> run(block: suspend () -> R): R = block()
             }), repository = null, liveSink = { _, _ -> },
             startWhoop = { events += "start-whoop" }, stopWhoop = { events += "stop-whoop" },
+            setWhoopPreferredAddress = { whoopTargets++ },
             scope = CoroutineScope(Dispatchers.Unconfined), log = {},
-            sourceOverride = { id, _ -> object : LiveHrSource {
+            whoopQueueOwner = Any(), whoopState = whoopLink,
+            sourceOverride = { id, _, link ->
+                linkCallbacks[id] = link
+                object : LiveHrSource {
                 override fun scan() = error("unexpected scan")
                 override fun connect(address: String) {
                     events += "connect:$id:$address"
@@ -240,6 +248,49 @@ class SourceCoordinatorAdoptionTest {
         dao.devices["my-whoop"] = whoopRow("my-whoop", null)
         dao.devices["ring"] = strapRow("ring", "AA:BB:CC:DD:EE:02").copy(sourceKind = SourceKind.oura.name)
         dao.devices["headband"] = strapRow("headband", "AA:BB:CC:DD:EE:03").copy(sourceKind = SourceKind.muse.name)
+    }
+
+    @Test
+    fun mixedRegistryConnectsEveryDeviceWithoutFocusChurn() = runBlocking {
+        val h = wearables()
+        h.dao.devices["my-whoop"] = whoopRow("my-whoop", "AA:BB:CC:DD:EE:01")
+        h.dao.devices["polar-a"] = strapRow("polar-a", "AA:BB:CC:DD:EE:04")
+        h.dao.devices["polar-b"] = strapRow("polar-b", "AA:BB:CC:DD:EE:05")
+        h.dao.devices["treadmill"] = strapRow("treadmill", "AA:BB:CC:DD:EE:06")
+            .copy(sourceKind = SourceKind.ftms.name)
+        assertTrue(h.focus("my-whoop"))
+        assertEquals(setOf("ring", "headband", "polar-a", "polar-b", "treadmill"),
+            h.events.filter { it.startsWith("connect:") }.map { it.split(':')[1] }.toSet())
+        assertEquals(1, h.whoopTargets)
+        h.events.clear()
+        for (id in h.dao.devices.keys) assertTrue(h.focus(id))
+        assertTrue(h.events.isEmpty())
+        h.dao.devices["polar-a"] = h.dao.devices.getValue("polar-a").copy(status = DeviceStatus.disabled.name)
+        assertTrue(h.coordinator.reconcileRegistry())
+        assertEquals(listOf("stop:polar-a"), h.events)
+        h.dao.devices["polar-a"] = h.dao.devices.getValue("polar-a").copy(status = DeviceStatus.paired.name)
+        h.events.clear()
+        assertTrue(h.coordinator.reconcileRegistry())
+        assertEquals(listOf("connect:polar-a:AA:BB:CC:DD:EE:04"), h.events)
+    }
+
+    @Test
+    fun devicesReportThePhysicalLinkForEachIdAfterFocusMovesToPolar() = runBlocking {
+        val h = wearables()
+        h.dao.devices["polar-a"] = strapRow("polar-a", "AA:BB:CC:DD:EE:04")
+        h.dao.devices["polar-b"] = strapRow("polar-b", "AA:BB:CC:DD:EE:05")
+        assertTrue(h.focus("my-whoop"))
+        h.whoopLink.value = LiveState(connected = true)
+        h.linkCallbacks.getValue("polar-a")(true)
+        assertTrue(h.focus("polar-a"))
+        h.whoopLink.value = LiveState(connected = false)
+        val links = h.coordinator.deviceLinks.first()
+        assertEquals(false, links["my-whoop"]?.connected)
+        assertEquals(true, links["polar-a"]?.connected)
+        assertEquals(false, links["polar-b"]?.connected)
+        assertTrue(h.focus("polar-b"))
+        assertEquals(true, h.coordinator.deviceLinks.first()["polar-a"]?.connected)
+        assertEquals(false, h.coordinator.focusedLive.first().state.connected)
     }
 
     @Test
@@ -458,8 +509,8 @@ class SourceCoordinatorAdoptionTest {
     }
 
     @Test
-    fun makeActiveDifferentStrapStillChurns() = runBlocking {
-        // Two WHOOP rows for DIFFERENT physical straps: switching must drop + reconnect.
+    fun focusingSecondWhoopDoesNotTakeOverLiveOwner() = runBlocking {
+        // The singleton transport is not reassigned by a focus-only operation.
         val dao = daoWithTwoWhoops(
             activeId = "my-whoop", activePeripheral = "AA:BB:CC:DD:EE:01",
             otherId = "whoop-aabbccddee02", otherPeripheral = "AA:BB:CC:DD:EE:02",
@@ -473,8 +524,12 @@ class SourceCoordinatorAdoptionTest {
         dao.demoteActive(); dao.promote("whoop-aabbccddee02", 200)
         coordinator.onActiveDeviceChanged("whoop-aabbccddee02")
 
-        assertEquals("a different WHOOP must drop the current link", 1, stops)
-        assertEquals("a different WHOOP must reconnect", 1, starts)
+        assertEquals(0, stops)
+        assertEquals(0, starts)
+        dao.archiveDevice("my-whoop")
+        assertTrue(coordinator.reconcileRegistry())
+        assertEquals(1, stops)
+        assertEquals("A different WHOOP cannot inherit an in-flight offload session", 0, starts)
     }
 
     // MARK: - "Last seen" is stamped by the link, not by the wizard (#1527)

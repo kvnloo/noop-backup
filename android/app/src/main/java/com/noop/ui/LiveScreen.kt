@@ -95,23 +95,23 @@ private val LIVE_HERO_RADIUS: Dp = 26.dp
 
 @Composable
 fun LiveScreen(viewModel: AppViewModel, onManageDevices: () -> Unit = {}) {
-    val strapLive by viewModel.live.collectAsStateWithLifecycle()
-    val wearableLive by viewModel.focusedWearableLive.collectAsStateWithLifecycle(initialValue = null)
+    val focused by viewModel.focusedLive.collectAsStateWithLifecycle(
+        initialValue = com.noop.ble.SourceCoordinator.FocusedLive(),
+    )
     // #628: the Oura ring's live wear/charge state (null for WHOOP / before evidence). Preferred by the
     // "Worn" stat below, so removing the ring or putting it on the charger flips it instead of lingering.
     val ouraWear by viewModel.ouraWearState.collectAsStateWithLifecycle()
     // #2075: the console must read out the ACTIVE device, not whichever LiveState field is populated.
-    val activeIsWhoop by viewModel.activeIsWhoop.collectAsStateWithLifecycle()
+    val activeIsWhoop = focused.ownsWhoop
     val ouraBatteryPct by viewModel.ouraBatteryPct.collectAsStateWithLifecycle()
     // #2305: a ring gets its own status line + reconnect in the slots the WHOOP picker / Connect row used
     // to fill regardless of the active device.
     val activeIsOura by viewModel.activeIsOura.collectAsStateWithLifecycle()
     val ringPhase by viewModel.ouraLinkPhase.collectAsStateWithLifecycle()
     val activeIsMuse by viewModel.activeIsMuse.collectAsStateWithLifecycle()
-    val showWearable = activeIsOura || activeIsMuse
-    val live = if (showWearable) wearableLive ?: LiveState() else strapLive
+    val live = focused.state
     val strapBpm by viewModel.bpm.collectAsStateWithLifecycle()
-    val bpm = if (showWearable) live.heartRate else strapBpm
+    val bpm = if (activeIsWhoop && live.heartRate != null) strapBpm else live.heartRate
     val selectedModel by viewModel.selectedModel.collectAsStateWithLifecycle()
     // Active band name (MW-6) — names the band whose live data the console shows; falls back to "WHOOP".
     val activeDeviceName by viewModel.activeDeviceName.collectAsStateWithLifecycle()

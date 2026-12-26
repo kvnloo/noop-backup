@@ -1265,14 +1265,14 @@ fun TodayScreen(
             .minusDays(13)
             .atStartOfDay(ZoneId.systemDefault())
             .toEpochSecond()
-        val recentUnion = viewModel.repo.workoutsAllSources(viewModel.deviceId, recentCutoff, now)
+        val recentUnion = viewModel.workoutsAllSources(recentCutoff, now)
             .sortedByDescending { it.startTs }
         val sig = 31 * days.hashCode() + recentUnion.hashCode()
         if (viewModel.todayFooterLoadedSig == sig) return@LaunchedEffect
         // Union of the active strap id + legacy "my-whoop" (#814), NOT the literal id alone: after a
         // re-pair the fresh recordings live under "whoop-<id>", and a pinned read undercounted them
         // in the Whoop pill exactly like the feed dropped them from "Latest Workouts".
-        val whoopWorkouts = viewModel.repo.workoutsUnion(viewModel.deviceId, 0L, now)
+        val whoopWorkouts = viewModel.recordedWorkouts(0L, now)
         // Apple Health and Health Connect are separate sources (since #34), keep them separate in the
         // provenance footer too, so Health Connect data isn't mislabelled under the "Apple Health" pill
         // (issue #53). The recent-workouts list below still unions all sources for a combined feed.
@@ -1290,7 +1290,7 @@ fun TodayScreen(
             // populated graph.
             recentWorkouts = viewModel.repo.fillWorkoutHrFromStrap(
                 recentUnion,
-                strapDeviceId = viewModel.deviceId,
+                strapDeviceId = viewModel.workoutFallbackDeviceId,
                 effortMethod = NoopPrefs.effortMethod(context),
             ),
             whoopDays = days.size,
@@ -4092,12 +4092,7 @@ private fun HostedCardsSection(
                 HostedCard.SLEEP_MARKS -> SleepMarkCard(
                     onMark = { type ->
                         val mark = SleepMark.now(type)
-                        viewModel.ble.externalLog(mark.logLine())
-                        scope.launch {
-                            runCatching {
-                                viewModel.repo.upsertMetricSeries(listOf(mark.metricPoint("my-whoop")))
-                            }
-                        }
+                        viewModel.recordSleepMark(mark)
                         Toast.makeText(context, mark.confirmation(), Toast.LENGTH_SHORT).show()
                     }
                 )
@@ -6424,15 +6419,14 @@ private fun LiquidKeyTile(
 // and its thin Health Connect import collapse to the richer row, so neither the feed shows a
 // duplicate card nor the HR trend a doubled sport glyph. dropDetectedShadows/filterDismissed are
 // deliberately absent: `detected` rows live under `<deviceId>-noop`, which this union never queries.
-private suspend fun WhoopRepository.workoutsAllSources(
-    activeDeviceId: String,
+private suspend fun AppViewModel.workoutsAllSources(
     from: Long,
     to: Long,
 ): List<WorkoutRow> =
     WorkoutEditing.dedupCrossSource(
-        workoutsUnion(activeDeviceId, from, to) +
-            workouts("apple-health", from, to) +
-            workouts("health-connect", from, to)
+        recordedWorkouts(from, to) +
+            repo.workouts("apple-health", from, to) +
+            repo.workouts("health-connect", from, to)
     )
 
 // MARK: - Heart-rate trend (today's continuous HR off the strap's own ~1Hz history)
@@ -6542,7 +6536,15 @@ private fun HeartRateTrendCard(
     val live by viewModel.live.collectAsStateWithLifecycle()
     // Re-load when the day list changes (an import updates it), when the day selector moves, and, via the
     // sync tokens, when a strap offload banks fresh HR samples for the current window. Also on first compose.
-    LaunchedEffect(days, selectedDay, today, live.lastSyncAt, live.syncChunksThisSession, dayCycleMode) {
+    // Generic straps bank samples without emitting WHOOP sync tokens or changing scored rows.
+    var hrRefresh by remember { mutableStateOf(0) }
+    LaunchedEffect(selectedDay, today) {
+        if (selectedDay == today) while (true) {
+            delay(60_000)
+            hrRefresh++
+        }
+    }
+    LaunchedEffect(days, selectedDay, today, live.lastSyncAt, live.syncChunksThisSession, dayCycleMode, hrRefresh) {
         val zone = ZoneId.systemDefault()
         val calendarStart = selectedDay.atStartOfDay(zone).toEpochSecond()
         val nextStart = selectedDay.plusDays(1).atStartOfDay(zone).toEpochSecond()
@@ -6558,12 +6560,9 @@ private fun HeartRateTrendCard(
             ?: calendarStart
         val end = markerRows.firstOrNull { it.day == selectedDay.plusDays(1).toString() }?.value?.toLong()
             ?.minus(1L) ?: calendarEnd
-        // #908: the Today HR curve reads the active strap ∪ canonical "my-whoop" union, NOT a hardcoded
-        // "my-whoop". A strap re-added via the device manager banks live HR under its own fresh id, so a
-        // pinned read showed the "no heart rate banked yet today" empty state. Single-WHOOP ⇒ one id ⇒ same.
-        buckets = viewModel.repo.hrBucketsUnion(
-            viewModel.activeStrapId, start, end, HR_CARD_BUCKET_SECONDS,
-        )
+        // Select one registry HR source for the whole window; never splice two people's readings.
+        val hrOwner = viewModel.hrOwnerForWindow(selectedDay.toString(), start, end)
+        buckets = viewModel.repo.hrBucketsForDevice(hrOwner, start, end, HR_CARD_BUCKET_SECONDS)
         // The sleep that ended within the chart window (the night before / this morning), anchors
         // the band + the Charge-at-wake marker. A wide lower bound catches an onset before midnight.
         // Resolves the day's bridged MAIN-night span via `mainSleepSpan` (the SAME resolver the Sleep
@@ -6578,7 +6577,7 @@ private fun HeartRateTrendCard(
                 .filter { it.startTs <= end && it.endTs >= start }   // overlaps the window
             val habitualMidsleepSec = viewModel.repo.habitualMidsleepSec(viewModel.activeStrapId)
             mainSleepSpan(overlapping, habitualMidsleepSec)?.let { (spanStart, spanEnd) ->
-                SleepSession(deviceId = "my-whoop", startTs = spanStart, endTs = spanEnd)
+                SleepSession(deviceId = hrOwner, startTs = spanStart, endTs = spanEnd)
             }
         }.getOrNull()
         // Workouts overlapping the window, each gets a sport glyph at its in-window HR peak.
@@ -6587,7 +6586,7 @@ private fun HeartRateTrendCard(
         // "Last Workouts" feed below showed them (#34/#53). The glyph self-hides when no strap HR
         // overlaps, so an import with no matching strap curve simply draws nothing.
         workoutsToday = runCatching {
-            viewModel.repo.workoutsAllSources(viewModel.deviceId, start - 6 * 3600L, end)
+            viewModel.workoutsAllSources(start - 6 * 3600L, end)
                 .filter { it.startTs <= end && it.endTs >= start }
         }.getOrDefault(emptyList())
     }

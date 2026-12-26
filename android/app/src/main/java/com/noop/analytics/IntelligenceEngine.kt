@@ -1605,9 +1605,8 @@ object IntelligenceEngine {
         // re-labelled rows (both under [importedDeviceId]); apple-health / health-connect carry Health
         // imports , a detected bout overlapping ANY of them is skipped below.
         val windowStart = nowSeconds - maxDays.toLong() * SECONDS_PER_DAY - StreamReadCap.LOOKBACK_SECONDS
-        val realWorkouts = repo.workouts(importedDeviceId, windowStart, nowSeconds) +
-            repo.workouts("apple-health", windowStart, nowSeconds) +
-            repo.workouts("health-connect", windowStart, nowSeconds)
+        val realWorkouts = (candidatePriorities.map { it.first } + listOf(importedDeviceId,
+            "apple-health", "health-connect")).distinct().flatMap { repo.workouts(it, windowStart, nowSeconds) }
 
         // ── Pass 2: re-score every offloaded night against the now-seeded baseline. Only the
         // recovery composite is recomputed (cheap, baseline-dependent); every other field was
@@ -1853,9 +1852,12 @@ object IntelligenceEngine {
                     // too thin, silently showing no HR/calories). Same natural key (deviceId, startTs,
                     // sport), so the upsert below updates the existing row in place rather than
                     // duplicating it.
-                    val backfilled = backfillWorkoutFromDetectedBout(
+                    val dayDevice = resolvedScoreOwnerByDay[daily.day] ?: importedDeviceId
+                    val backfilled = if (!WhoopRepository.isStrapNativeWorkout(collider.source) ||
+                        collider.deviceId.removeSuffix("-noop") == dayDevice
+                    ) backfillWorkoutFromDetectedBout(
                         collider, avgBpm = avgBpm, peakHR = s.peakHR, caloriesKcal = s.caloriesKcal, strain = s.strain,
-                    )
+                    ) else collider
                     val didBackfill = backfilled != collider
                     if (didBackfill) workoutBackfills.add(backfilled)
                     workoutsTraceSink?.invoke(
@@ -2844,7 +2846,7 @@ object IntelligenceEngine {
      * check is the same `LIMIT 1` over the same window the caller already reads. Mirrors the Swift
      * IntelligenceEngine.resolveDayOwner.
      */
-    private suspend fun resolveDayOwner(
+    internal suspend fun resolveDayOwner(
         repo: WhoopRepository,
         ownerSource: DayOwnerSource?,
         candidatePriorities: List<Pair<String, Int>>,
